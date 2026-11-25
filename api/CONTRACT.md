@@ -1,4 +1,4 @@
-# PullBoard REST contract — v1.9.0 (attention retention in context)
+# PullBoard REST contract — v1.10.0 (GitHub conversation replies)
 
 The normative machine-readable schemas are in [openapi.json](openapi.json).
 All paths are same-origin under `/api`, JSON uses `snake_case`, IDs are opaque strings
@@ -6,7 +6,9 @@ All paths are same-origin under `/api`, JSON uses `snake_case`, IDs are opaque s
 explicitly as `null`. Arrays are always present (possibly empty). Unknown request
 fields are rejected. Error responses use `ErrorResponse` even for routing, extraction,
 validation and upstream errors. No endpoint returns secrets or raw upstream errors.
-This extends v1.8.0 by exposing the configured attention retention limit in `Context`.
+This extends v1.9.0 with `pr_reply` attention for human replies in GitHub conversations
+the verified user has participated in, and discovery of commented/reviewed open PRs.
+Explicit resolution still clears attention and never opens a notification.
 Attention display and retention rules remain unchanged. Ordered sprint board/pattern
 configuration is unchanged: the first board and first pattern identify the user's current
 sprint; all boards supply display sprints and all patterns allow creation choices.
@@ -437,6 +439,19 @@ account mentions and the user's subsequent comment clears prior mentions on that
 issue. For Jira, a resolution field or Done status category does not clear attention:
 only status `Closed` excludes the issue; every other status remains open. Reply
 clearing still applies independently of status.
+
+GitHub additionally opens `pr_reply` attention for a human comment strictly after
+the verified user's first human comment in the same stream, without requiring an
+`@mention`. This applies independently to each inline review thread and to regular
+comments in the flat PR conversation. Existing mention/own-PR feedback reasons take
+precedence. Earlier comments, equal-time first participation, bots, commits and
+unrelated threads do not open reply attention. A submitted review alone does not
+count as participation in the flat conversation or clear another stream. The user's
+strictly later reply clears prior events in that stream as usual; an explicit thread
+resolution clears even unanswered replies and does not itself create attention.
+Discovery includes fully paginated `commenter` and `reviewed-by` open-PR searches
+alongside author, requested-reviewer and mention searches, deduplicated before
+hydration under the same repository policy, transport bounds and search-limit errors.
 
 `waiting_since` is the oldest still-unanswered upstream timestamp, never local
 discovery time. Never manufacture timestamps when history is inaccessible.

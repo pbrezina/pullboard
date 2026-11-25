@@ -2,14 +2,22 @@
 
 ## What remains unanswered
 
-Needs Attention combines Jira mentions, direct PR review requests/mentions and
-feedback on your own PRs. It sorts by the **oldest still-unanswered upstream
-timestamp**, not the last fetch or last push.
+Needs Attention combines Jira mentions, direct PR review requests/mentions,
+feedback on your own PRs and replies to your GitHub comments. It sorts by the
+**oldest still-unanswered upstream timestamp**, not the last fetch or last push.
 
 - Each upstream review conversation is an independent stream. Your own reply or
   upstream resolution clears that stream's earlier events; later events reopen it.
 - General flat PR discussion is one separate stream. Replying there does not clear
   unrelated review threads.
+- On GitHub, a human reply after your comment in the same inline thread or flat
+  conversation opens **Reply to your comment** attention, even without an `@mention`.
+  Your later reply clears it; subsequent replies can reopen it. Comments before your
+  participation, unrelated threads, bots and pushes do not trigger this reason.
+  Submitting a review alone does not join the flat conversation. Clicking
+  **Resolve conversation** clears that thread without creating a notification.
+  Discovery includes open PRs you commented on or reviewed, even when a review is
+  no longer requested.
 - A qualifying submitted review or a regular comment in the PR/MR conversation
   from your account clears the review-request notification on the next successful
   refresh, if it was posted after the latest request. A new request can bring the

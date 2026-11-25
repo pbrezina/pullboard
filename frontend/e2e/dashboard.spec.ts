@@ -204,6 +204,29 @@ async function mockApi(
   return Object.assign(writes, { releaseLinkedBoard });
 }
 
+test('unmentioned comment reply appears with its discussion link and accessible reason in both themes', async ({
+  page,
+}) => {
+  const replied = pr({
+    ...review,
+    attention: {
+      ...attention(),
+      reasons: ['pr_reply'],
+      threads: [{ ...attention().threads[0], reason: 'pr_reply' }],
+    },
+  });
+  await mockApi(page, { snapshot: board({ issues: [], pull_requests: [replied] }) });
+  await page.goto('/');
+  const badge = page.getByRole('link', { name: 'Reply to your comment', exact: true });
+  await expect(badge).toBeVisible();
+  await expect(badge).toHaveAttribute('href', replied.attention!.threads[0].url);
+  await expect(page.getByText('You were mentioned', { exact: true })).toHaveCount(0);
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await page.getByRole('button', { name: 'Dark theme', exact: true }).click();
+  await expect(badge).toBeVisible();
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+});
+
 test('dense three-column workbench, matching card widths and natural heights, light/dark accessibility', async ({
   page,
 }) => {

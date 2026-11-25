@@ -92,6 +92,41 @@ async fn empty_safe_instance_contract_and_json_routes() {
 }
 
 #[tokio::test]
+async fn board_reply_attention_round_trips_through_cache_and_matches_shared_contract() {
+    let mut config = config();
+    config.forges = vec![forge("github", "https://api.github.com")];
+    let app = App::build(config).await.unwrap();
+    verify_sources(&app.cache, &app.config).await;
+    let mut pull = pr();
+    pull.is_mine = false;
+    pull.author = person("other");
+    let reply = json!({
+        "reasons":["pr_reply"],"waiting_since":"2026-11-25T10:00:00Z",
+        "threads":[{
+            "id":"reply-thread","url":"https://github.com/acme/widget/pull/42#discussion_r1",
+            "reason":"pr_reply","waiting_since":"2026-11-25T10:00:00Z",
+            "latest_unanswered_at":"2026-11-25T10:00:00Z","excerpt":"Updated as requested."
+        }],
+        "coverage":"partial"
+    });
+    pull.attention = Some(serde_json::from_value(reply.clone()).unwrap());
+    app.cache
+        .publish(vec![SourceUpdate {
+            source_id: "test-forge".into(),
+            result: Ok(SourceData {
+                pull_requests: vec![pull],
+                ..Default::default()
+            }),
+        }])
+        .await
+        .unwrap();
+    let (status, value) = call(app, "GET", "/api/board", json!({}), None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    validate_schema(&value, "Board");
+    assert_eq!(value["pull_requests"][0]["attention"], reply);
+}
+
+#[tokio::test]
 async fn context_exposes_effective_attention_display_and_retention_days() {
     for (yaml, default_days, retention_days) in [
         ("{}", 14, 180),

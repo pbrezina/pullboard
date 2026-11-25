@@ -2,6 +2,21 @@ import { TestBed } from '@angular/core/testing';
 import { AttentionDetail } from './attention-detail';
 import { attention } from '../testing/fixtures';
 describe('Attention badges', () => {
+  it('labels comment replies separately from mentions and links to the discussion', async () => {
+    const f = TestBed.createComponent(AttentionDetail);
+    const current = attention();
+    f.componentRef.setInput('attention', {
+      ...current,
+      reasons: ['pr_reply'],
+      threads: [{ ...current.threads[0], reason: 'pr_reply' }],
+    });
+    await f.whenStable();
+    const badge = f.nativeElement.querySelector('.attention-tag');
+    expect(badge.textContent).toContain('Reply to your comment');
+    expect(badge.querySelector('a').href).toBe(current.threads[0].url);
+    expect(f.nativeElement.textContent).not.toContain('You were mentioned');
+  });
+
   it('shows linked reasons and upstream waiting without coverage warnings, inline histories or disclosures', async () => {
     const f = TestBed.createComponent(AttentionDetail);
     f.componentRef.setInput('attention', { ...attention(), coverage: 'partial' });

@@ -285,7 +285,13 @@ impl Forge for Github {
     async fn discover_verified(&self, me: Identity, progress: Progress) -> Result<SourceData> {
         progress.discovering();
         let mut found = BTreeMap::new();
-        for qualifier in ["author", "review-requested", "mentions"] {
+        for qualifier in [
+            "author",
+            "review-requested",
+            "mentions",
+            "commenter",
+            "reviewed-by",
+        ] {
             let q = format!("is:pr is:open {qualifier}:{}", me.username);
             let mut received = 0_u64;
             for page in 1..=self.http.max_pages() {
@@ -347,7 +353,7 @@ impl Forge for Github {
         progress.fetching(Some(
             u64::try_from(found.len()).map_err(|_| Error::upstream())?,
         ));
-        let mut data=SourceData {coverage_notes:vec!["GitHub discovery uses author, requested-reviewer and mention search, limited by credential permissions, GitHub indexing and the 1000-result search ceiling. Team-only review requests and inaccessible/deleted history are not guaranteed.".into()],identity:Some(me.clone()),..Default::default()};
+        let mut data=SourceData {coverage_notes:vec!["GitHub discovery uses author, requested-reviewer, mention, commenter and reviewed-by search, limited by credential permissions, GitHub indexing and the 1000-result search ceiling. Team-only review requests and inaccessible/deleted history are not guaranteed.".into()],identity:Some(me.clone()),..Default::default()};
         // Count active PRs, not just batches: a wide batch must not multiply
         // the configured item-concurrency bound. No detached tasks are spawned.
         let concurrent = self.http.limits().max_concurrent_items;
@@ -713,6 +719,7 @@ impl Github {
                 excerpt: body,
             });
         }
+        flat.open_participating_replies();
         for r in &reviews {
             if let Some(at) = r.submitted_at
                 && !r.user.login.eq_ignore_ascii_case(me)
@@ -913,12 +920,14 @@ impl Github {
                     .and_modify(|all_handled| *all_handled &= handled)
                     .or_insert(handled);
             }
-            out.push(Thread {
+            let mut thread = Thread {
                 id: t.id,
                 url: thread_url,
                 resolved: t.is_resolved,
                 events,
-            });
+            };
+            thread.open_participating_replies();
+            out.push(thread);
         }
         Ok(ReviewHistory {
             threads: out,

@@ -59,6 +59,367 @@ async fn inventory(server: &MockServer, keys: &[(&str, &str, u64)]) {
     }
 }
 
+#[tokio::test]
+async fn participated_pr_discovery_paginates_deduplicates_and_filters_repositories() {
+    let server = MockServer::start().await;
+    get_json(&server, "/user", github_user(1, "me")).await;
+    for qualifier in ["author", "review-requested", "mentions"] {
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .and(query_param("q", format!("is:pr is:open {qualifier}:me")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"total_count":0,"incomplete_results":false,"items":[]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    for qualifier in ["commenter", "reviewed-by"] {
+        for (page, repo, number) in [(1, "widget", 42), (2, "widget", 7), (3, "excluded", 99)] {
+            Mock::given(method("GET"))
+                .and(path("/search/issues"))
+                .and(query_param("q", format!("is:pr is:open {qualifier}:me")))
+                .and(query_param("page", page.to_string()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "total_count":3,"incomplete_results":false,
+                    "items":[{"number":number,"repository_url":format!("https://api.github.com/repos/acme/{repo}")}]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+    }
+    let mut pulls: Vec<_> = [7, 42]
+        .into_iter()
+        .map(|number| graph_pull("acme", "widget", number))
+        .collect();
+    for pull in &mut pulls {
+        pull["author"] = graph_actor(2, "alpha");
+        pull["reviewRequests"] = connection(vec![]);
+    }
+    graph_batch(&server, pulls).await;
+    let mut config = forge("github", &server.uri());
+    config.include_repositories = vec!["acme/*".into()];
+    config.exclude_repositories = vec!["acme/excluded".into()];
+    let adapter = forge::build(&config, &Upstream::default()).await.unwrap();
+    let progress = Progress::recording("test-forge");
+    let data = adapter
+        .discover_with_progress(progress.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        data.pull_requests
+            .iter()
+            .map(|p| p.number)
+            .collect::<Vec<_>>(),
+        [7, 42]
+    );
+    assert_eq!(progress.snapshot().unwrap().total_items, Some(2));
+    assert_eq!(progress.snapshot().unwrap().completed_items, 2);
+}
+
+#[tokio::test]
+async fn failed_or_incomplete_participated_pr_searches_fail_the_source() {
+    for qualifier in ["commenter", "reviewed-by"] {
+        for mode in ["http", "incomplete", "ceiling", "page"] {
+            let server = MockServer::start().await;
+            inventory(&server, &[]).await;
+            let response = match mode {
+                "http" => ResponseTemplate::new(500),
+                "incomplete" => ResponseTemplate::new(200).set_body_json(
+                    json!({"total_count":0,"incomplete_results":true,"items":[]}),
+                ),
+                "ceiling" => ResponseTemplate::new(200).set_body_json(
+                    json!({"total_count":1001,"incomplete_results":false,"items":[]}),
+                ),
+                _ => ResponseTemplate::new(200).set_body_json(json!({
+                    "total_count":2,"incomplete_results":false,
+                    "items":[{"number":42,"repository_url":"https://api.github.com/repos/acme/widget"}]
+                })),
+            };
+            Mock::given(method("GET"))
+                .and(path("/search/issues"))
+                .and(query_param("q", format!("is:pr is:open {qualifier}:me")))
+                .and(query_param("page", "1"))
+                .respond_with(response)
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            if mode == "page" {
+                Mock::given(method("GET"))
+                    .and(path("/search/issues"))
+                    .and(query_param("q", format!("is:pr is:open {qualifier}:me")))
+                    .and(query_param("page", "2"))
+                    .respond_with(ResponseTemplate::new(500))
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+            let adapter = forge::build(&forge("github", &server.uri()), &Upstream::default())
+                .await
+                .unwrap();
+            assert!(adapter.discover().await.is_err(), "{qualifier}: {mode}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unmentioned_replies_reopen_attention_after_comment_or_review_answers_request() {
+    for inline in [false, true] {
+        let server = MockServer::start().await;
+        inventory(&server, &[("acme", "widget", 42)]).await;
+        let mut pull = graph_pull("acme", "widget", 42);
+        pull["author"] = graph_actor(2, "alpha");
+        let comments = connection(vec![
+            graph_comment("Can you clarify this?", 2, graph_actor(1, "me")),
+            graph_comment("Updated as requested.", 4, graph_actor(2, "alpha")),
+        ]);
+        let thread_id = if inline {
+            pull["reviews"] = connection(vec![json!({
+                "id":"own-review","body":"Please see my comments.",
+                "author":graph_actor(1,"me"),"state":"CHANGES_REQUESTED",
+                "submittedAt":"2026-01-02T00:00:00Z"
+            })]);
+            pull["reviewThreads"] = connection(vec![json!({
+                "id":"inline","isResolved":false,"comments":comments
+            })]);
+            "inline"
+        } else {
+            pull["comments"] = comments;
+            "conversation"
+        };
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widget/issues/42/timeline"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "event":"review_requested","created_at":"2026-01-01T00:00:00Z",
+                "requested_reviewer":github_user(1,"me"),"actor":github_user(2,"alpha")
+            }])))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        graph_batch(&server, vec![pull]).await;
+        let adapter = forge::build(&forge("github", &server.uri()), &Upstream::default())
+            .await
+            .unwrap();
+        let data = adapter.discover().await.unwrap();
+        let attention = data.pull_requests[0].attention.as_ref().unwrap();
+        assert_eq!(attention.threads.len(), 1);
+        assert_eq!(attention.threads[0].id, thread_id);
+        assert_eq!(attention.reasons, [pullboard::model::Reason::PrReply]);
+        assert_eq!(attention.threads[0].excerpt, "Updated as requested.");
+        assert_eq!(
+            attention.waiting_since.to_rfc3339(),
+            "2026-01-04T00:00:00+00:00"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reply_attention_preserves_stream_participation_clearing_and_timestamps() {
+    for inline in [false, true] {
+        for mode in [
+            "reply",
+            "answered",
+            "reopened",
+            "earlier",
+            "equal-first",
+            "equal-answer",
+            "bot-reply",
+            "bot-participation",
+            "unrelated",
+            "push-only",
+            "review-only",
+            "mention",
+            "own-pr",
+            "follow-up",
+            "late-bot",
+            "resolved",
+        ] {
+            if mode == "resolved" && !inline {
+                continue; // Flat conversations have no upstream resolution flag.
+            }
+            let server = MockServer::start().await;
+            inventory(&server, &[("acme", "widget", 42)]).await;
+            let mut pull = graph_pull("acme", "widget", 42);
+            pull["author"] = graph_actor(2, "alpha");
+            pull["reviewRequests"] = connection(vec![]);
+            let mut own = graph_comment("Please clarify.", 2, graph_actor(1, "ME"));
+            let mut reply = graph_comment("Here are the details.", 4, graph_actor(2, "alpha"));
+            if mode == "bot-participation" {
+                own["author"]["__typename"] = json!("Bot");
+            }
+            if mode == "bot-reply" {
+                reply["author"]["__typename"] = json!("Bot");
+            }
+            if mode == "earlier" {
+                reply["createdAt"] = json!("2026-01-01T00:00:00Z");
+            }
+            if mode == "equal-first" {
+                reply["createdAt"] = own["createdAt"].clone();
+            }
+            if mode == "mention" {
+                reply["body"] = json!("Here are the details, @me.");
+            }
+            if mode == "own-pr" {
+                pull["author"] = graph_actor(1, "me");
+            }
+            let mut comments = if matches!(mode, "unrelated" | "review-only") {
+                vec![reply]
+            } else if mode == "push-only" {
+                vec![own.clone()]
+            } else {
+                // Evaluation must use timestamps, not incidental input order.
+                vec![reply, own.clone()]
+            };
+            if mode == "unrelated" {
+                if inline {
+                    pull["comments"] = connection(vec![own]);
+                } else {
+                    pull["reviewThreads"] = connection(vec![json!({
+                        "id":"unrelated","isResolved":false,"comments":connection(vec![own])
+                    })]);
+                }
+            }
+            if mode == "review-only" {
+                pull["reviews"] = connection(vec![json!({
+                    "id":"own-review","body":"Please clarify.","author":graph_actor(1,"me"),
+                    "state":"CHANGES_REQUESTED","submittedAt":"2026-01-02T00:00:00Z"
+                })]);
+            }
+            if matches!(mode, "answered" | "reopened" | "equal-answer") {
+                comments.push(graph_comment(
+                    "Thanks.",
+                    if mode == "equal-answer" { 4 } else { 5 },
+                    graph_actor(1, "me"),
+                ));
+            }
+            if matches!(mode, "reopened" | "follow-up" | "late-bot") {
+                let mut actor = graph_actor(3, "other");
+                if mode == "late-bot" {
+                    actor["__typename"] = json!("Bot");
+                }
+                comments.push(graph_comment("More details.", 7, actor));
+            }
+            if inline {
+                pull["reviewThreads"] = connection(vec![json!({
+                    "id":"inline","isResolved":mode == "resolved","comments":connection(comments)
+                })]);
+            } else {
+                pull["comments"] = connection(comments);
+            }
+            graph_batch(&server, vec![pull]).await;
+            let adapter = forge::build(&forge("github", &server.uri()), &Upstream::default())
+                .await
+                .unwrap();
+            let data = adapter.discover().await.unwrap();
+            let attention = data.pull_requests[0].attention.as_ref();
+            let expected = matches!(
+                mode,
+                "reply"
+                    | "reopened"
+                    | "equal-answer"
+                    | "mention"
+                    | "own-pr"
+                    | "follow-up"
+                    | "late-bot"
+            );
+            assert_eq!(attention.is_some(), expected, "inline={inline}, {mode}");
+            if let Some(attention) = attention {
+                let reason = match mode {
+                    "mention" => pullboard::model::Reason::PrMention,
+                    "own-pr" => pullboard::model::Reason::AuthorFeedback,
+                    _ => pullboard::model::Reason::PrReply,
+                };
+                assert_eq!(attention.reasons, [reason], "inline={inline}, {mode}");
+                assert_eq!(attention.threads.len(), 1, "inline={inline}, {mode}");
+                let day = if mode == "reopened" { 7 } else { 4 };
+                assert_eq!(
+                    attention.waiting_since.to_rfc3339(),
+                    format!("2026-01-{day:02}T00:00:00+00:00"),
+                    "inline={inline}, {mode}"
+                );
+                let latest = if mode == "follow-up" { 7 } else { day };
+                assert_eq!(
+                    attention.threads[0]
+                        .latest_unanswered_at
+                        .unwrap()
+                        .to_rfc3339(),
+                    format!("2026-01-{latest:02}T00:00:00+00:00"),
+                    "inline={inline}, {mode}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn reply_attention_uses_participation_and_replies_from_every_comment_page() {
+    for inline in [false, true] {
+        let server = MockServer::start().await;
+        inventory(&server, &[("acme", "widget", 42)]).await;
+        let mut pull = graph_pull("acme", "widget", 42);
+        pull["author"] = graph_actor(2, "alpha");
+        pull["reviewRequests"] = connection(vec![]);
+        let comments = paged(
+            vec![graph_comment(
+                "Earlier discussion.",
+                1,
+                graph_actor(2, "alpha"),
+            )],
+            3,
+            "participation",
+        );
+        let node = if inline {
+            pull["reviewThreads"] = connection(vec![json!({
+                "id":"inline","isResolved":false,"comments":comments
+            })]);
+            "inline"
+        } else {
+            pull["comments"] = comments;
+            "PR_acme_widget_42"
+        };
+        graph_page(
+            &server,
+            node,
+            "comments",
+            "participation",
+            paged(
+                vec![graph_comment("Can you clarify?", 2, graph_actor(1, "me"))],
+                3,
+                "reply",
+            ),
+        )
+        .await;
+        graph_page(
+            &server,
+            node,
+            "comments",
+            "reply",
+            final_page(
+                vec![graph_comment(
+                    "Here are the details.",
+                    4,
+                    graph_actor(2, "alpha"),
+                )],
+                3,
+            ),
+        )
+        .await;
+        graph_batch(&server, vec![pull]).await;
+        let adapter = forge::build(&forge("github", &server.uri()), &Upstream::default())
+            .await
+            .unwrap();
+        let data = adapter.discover().await.unwrap();
+        let attention = data.pull_requests[0].attention.as_ref().unwrap();
+        assert_eq!(attention.reasons, [pullboard::model::Reason::PrReply]);
+        assert_eq!(
+            attention.waiting_since.to_rfc3339(),
+            "2026-01-04T00:00:00+00:00"
+        );
+    }
+}
+
 fn paged(nodes: Vec<Value>, total: usize, cursor: &str) -> Value {
     json!({"nodes":nodes,"totalCount":total,"pageInfo":{"hasNextPage":true,"endCursor":cursor}})
 }
@@ -143,7 +504,7 @@ async fn mixed_repositories_share_one_actual_batch_and_keep_complete_public_payl
             .iter()
             .any(|r| r.method == "GET" && r.url.path().contains("/pulls/"))
     );
-    assert_eq!(requests.len(), 8); // identity, three searches, batch, two timelines, assigned issues
+    assert_eq!(requests.len(), 10); // identity, five searches, batch, two timelines, assigned issues
 }
 
 #[tokio::test]
@@ -729,7 +1090,7 @@ async fn short_search_pages_do_not_truncate_inventory_and_timeline_follows_every
     for page in 1..=3 {
         Mock::given(method("GET")).and(path("/search/issues")).and(query_param("page",page.to_string()))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"total_count":3,"incomplete_results":false,"items":[{"number":page,"repository_url":"https://api.github.com/repos/acme/widget"}]})))
-            .expect(3).mount(&server).await;
+            .expect(5).mount(&server).await;
     }
     graph_batch(
         &server,

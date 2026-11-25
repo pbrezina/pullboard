@@ -1,4 +1,4 @@
-/** PullBoard v1.9 wire types. Keep in sync with api/openapi.json. */
+/** PullBoard v1.10 wire types. Keep in sync with api/openapi.json. */
 export type ForgeKind = 'github' | 'gitlab' | 'codeberg' | 'forgejo';
 export type SourceKind = ForgeKind | 'jira';
 export type Purpose = 'implementation' | 'review';
@@ -32,7 +32,8 @@ export interface Sprint {
   start_at: string | null;
   end_at: string | null;
 }
-export type AttentionReason = 'jira_mention' | 'review_request' | 'pr_mention' | 'author_feedback';
+export type AttentionReason =
+  'jira_mention' | 'review_request' | 'pr_mention' | 'author_feedback' | 'pr_reply';
 export interface AttentionThread {
   id: string;
   url: string;

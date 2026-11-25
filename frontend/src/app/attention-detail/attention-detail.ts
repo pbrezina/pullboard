@@ -7,6 +7,7 @@ export const reasonLabels: Record<AttentionReason, string> = {
   review_request: 'Review requested',
   pr_mention: 'You were mentioned',
   author_feedback: 'Feedback on your PR',
+  pr_reply: 'Reply to your comment',
 };
 
 @Component({

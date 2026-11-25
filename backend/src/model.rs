@@ -10,6 +10,7 @@ pub enum Reason {
     ReviewRequest,
     PrMention,
     AuthorFeedback,
+    PrReply,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

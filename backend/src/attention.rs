@@ -21,6 +21,25 @@ pub struct Thread {
 }
 
 impl Thread {
+    /// Call on a comment-only stream so reviews/description edits cannot invent
+    /// participation or be mistaken for replies in another conversation.
+    pub(crate) fn open_participating_replies(&mut self) {
+        let Some(participated_at) = self
+            .events
+            .iter()
+            .filter(|e| e.own && !e.bot)
+            .map(|e| e.at)
+            .min()
+        else {
+            return;
+        };
+        for event in &mut self.events {
+            if !event.own && !event.bot && event.at > participated_at && event.opens.is_none() {
+                event.opens = Some(Reason::PrReply);
+            }
+        }
+    }
+
     fn latest_own_reply_at(&self) -> Option<Time> {
         self.events
             .iter()
@@ -59,13 +78,12 @@ pub fn compute(threads: Vec<Thread>, partial: bool) -> Option<Attention> {
             if e.bot || e.own || cleared.is_some_and(|at| e.at < at) {
                 continue;
             }
-            if let Some(reason) = e.opens {
-                if oldest
+            if let Some(reason) = e.opens
+                && oldest
                     .as_ref()
                     .is_none_or(|(at, r, _)| (e.at, reason) < (*at, *r))
-                {
-                    oldest = Some((e.at, reason, e.excerpt));
-                }
+            {
+                oldest = Some((e.at, reason, e.excerpt));
             }
             if e.opens.is_some() || e.follow_up {
                 latest = latest.max(Some(e.at));

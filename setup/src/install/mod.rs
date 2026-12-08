@@ -20,6 +20,10 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const TEMPLATE: &str = include_str!("../../../deploy/systemd/pullboard.container");
+// Frozen previous policy: changing the current template must not make genuine
+// older installations look like unrelated custom user work.
+const LEGACY_TEMPLATE: &str = include_str!("legacy.container");
+const CA_HELPER: &str = include_str!("../../../scripts/prepare-ca-bundle.sh");
 const MAX_FILE: usize = 1024 * 1024;
 
 /// Fixed host locations; callers cannot select arbitrary installation targets.
@@ -67,6 +71,9 @@ impl Paths {
         self.home
             .join(".config/containers/systemd/pullboard.container")
     }
+    pub fn ca_helper(&self) -> PathBuf {
+        self.home.join(".config/pullboard/prepare-ca-bundle.sh")
+    }
     pub fn config_backup(&self) -> PathBuf {
         self.home.join(".config/pullboard/config.yaml.bak")
     }
@@ -94,9 +101,13 @@ impl Channel {
 /// Render the supplied hardening policy, changing only host port and image channel.
 pub fn render_quadlet(port: u16, channel: Channel) -> Result<String, InstallError> {
     validate_port(port)?;
-    Ok(TEMPLATE
+    Ok(render_template(TEMPLATE, port, channel))
+}
+
+fn render_template(template: &str, port: u16, channel: Channel) -> String {
+    template
         .replace("ghcr.io/pbrezina/pullboard:latest", channel.image())
-        .replace("127.0.0.1:3333:8080", &format!("127.0.0.1:{port}:8080")))
+        .replace("127.0.0.1:3333:8080", &format!("127.0.0.1:{port}:8080"))
 }
 
 fn validate_port(port: u16) -> Result<(), InstallError> {
@@ -120,9 +131,10 @@ fn template_settings(text: &str) -> Option<(u16, Channel)> {
         .into_iter()
         .find(|c| {
             render_quadlet(port, *c).is_ok_and(|rendered| {
+                let legacy = render_template(LEGACY_TEMPLATE, port, *c);
                 rendered == text
-                    // Accept the previous exact template so setup can upgrade it.
-                    || rendered.replace("ContainerName=pullboard\n", "") == text
+                    || legacy == text
+                    || legacy.replace("ContainerName=pullboard\n", "") == text
             })
         })
         .map(|channel| (port, channel))

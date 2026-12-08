@@ -2243,7 +2243,7 @@ impl Wizard {
         for line in self.summary() {
             p.say(&line);
         }
-        p.say("Create/replace ~/.config/pullboard/config.yaml and ~/.config/containers/systemd/pullboard.container. Files/backups are private (0600); retain one previous version; YAML comments may change.");
+        p.say("Create/replace ~/.config/pullboard/config.yaml, ~/.config/containers/systemd/pullboard.container and the managed ~/.config/pullboard/prepare-ca-bundle.sh startup helper. Files/backups are private (0600); retain one previous YAML/Quadlet version; YAML comments may change. Each service start copies host CA trust into ~/.config/pullboard/ca for a read-only container mount.");
         p.say("Choose an action to authorize these local writes and user-manager reload. Ctrl-C cancels without changes. Install only does not pull or start/restart a service.");
         Ok(p.select(
             "Install:",

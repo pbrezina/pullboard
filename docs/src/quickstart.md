@@ -184,6 +184,39 @@ read-only at `/app/config.yaml`. Use the container server settings above; a miss
 file fails startup. Prepare credentials as literal YAML values: this unit does
 **not** expose a keyring bridge or the desktop session bus.
 
+Setup also installs the managed CA startup helper. When installing the Quadlet
+manually from a repository checkout, install that helper first:
+
+```sh
+install -m 0600 scripts/prepare-ca-bundle.sh ~/.config/pullboard/prepare-ca-bundle.sh
+```
+
+Before every start/restart, the helper copies the first readable, nonempty regular
+system CA bundle from these locations, in order (distribution-managed symlinks are
+allowed):
+
+| Bundle location | Common distributions |
+| --- | --- |
+| `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` | Fedora/RHEL |
+| `/etc/ssl/certs/ca-certificates.crt` | Debian/Ubuntu/Alpine |
+| `/etc/ssl/ca-bundle.pem` | SUSE |
+| `/etc/ssl/cert.pem` | Arch and others |
+
+The complete bundle, including host-trusted corporate CAs, is copied atomically to
+`~/.config/pullboard/ca/ca-certificates.crt` and mounted read-only at
+`/etc/ssl/certs/ca-certificates.crt`. `SSL_CERT_FILE` points TLS clients at that
+container path; it is platform trust tooling, not another application configuration
+source. No private keys or certificate contents are shipped in the image or repository.
+Only the dedicated copy gets Podman's `:Z` label: never relabel the host's system
+trust bundle or disable TLS/SELinux to make it readable.
+
+Missing bundles and copy/publication failures stop startup with an explicit error,
+even if a previous copy remains on disk. Install/update the host's `ca-certificates`
+package and corporate trust anchors as appropriate, then restart the service.
+Restart after subsequent host trust updates too; the helper does not run periodically.
+This automatic host-trust copy applies to the supplied Quadlet, not the foreground
+`make run` helper. Successful TLS alone does not prove credentials or source refresh work.
+
 The unit is attached to `graphical-session.target`, not the ordinary user login
 target: it starts with the graphical session, not an SSH/terminal-only login, and
 stops when that graphical session ends. Your desktop must manage this systemd

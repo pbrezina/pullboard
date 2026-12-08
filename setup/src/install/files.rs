@@ -2,7 +2,7 @@
 //! EXCHANGE validates the displaced inode before accepting a replacement; NOREPLACE
 //! protects absent destinations. Existing bytes are backed up privately, never logged.
 
-use super::{InstallError, MAX_FILE, Paths, check_cancel};
+use super::{CA_HELPER, InstallError, MAX_FILE, Paths, check_cancel};
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
 use std::{
     cell::Cell,
@@ -21,11 +21,12 @@ const DIRS: [&str; 5] = [
     ".config/containers",
     ".config/containers/systemd",
 ];
-const TARGETS: [(usize, &str); 4] = [
+const TARGETS: [(usize, &str); 5] = [
     (2, "config.yaml"),
     (4, "pullboard.container"),
     (2, "config.yaml.bak"),
     (4, "pullboard.container.bak"),
+    (2, "prepare-ca-bundle.sh"),
 ];
 const INVALID: InstallError = InstallError(
     "installation path is unsafe, not owned by this user, linked, or writable by another user",
@@ -109,13 +110,21 @@ impl Snapshot {
                 &["pullboard.service", "pullboard.service.d", "service.d"],
             )?;
         }
-        let files = TARGETS
+        let files: Vec<Option<SavedFile>> = TARGETS
             .into_iter()
             .map(|(dir, name)| match &handles[dir] {
                 Some(h) => read_file(h, name),
                 None => Ok(None),
             })
             .collect::<Result<_, _>>()?;
+        if files[4]
+            .as_ref()
+            .is_some_and(|saved| saved.contents != CA_HELPER.as_bytes())
+        {
+            return Err(InstallError(
+                "existing CA startup helper is custom or unsupported; preserve it and resolve manually before setup",
+            ));
+        }
         Ok(Self { dirs, files })
     }
     pub(super) fn config_text(&self) -> Result<Option<String>, InstallError> {
@@ -445,6 +454,7 @@ fn save_inner(
     }
     let config_stage = Stage::new(&config_dir, yaml.as_bytes())?;
     let quadlet_stage = Stage::new(&quadlet_dir, quadlet.as_bytes())?;
+    let helper_stage = Stage::new(&config_dir, CA_HELPER.as_bytes())?;
     let config_backup = snapshot.files[0]
         .as_ref()
         .map(|f| Stage::new(&config_dir, &f.contents))
@@ -469,6 +479,13 @@ fn save_inner(
     verify_dirs(paths, &prepared)?;
     let commit = config_stage.replace(TARGETS[0].1, snapshot.files[0].as_ref());
     result.config = config_stage.installed(TARGETS[0].1);
+    commit?;
+    check_cancel(cancel)?;
+    verify_dirs(paths, &prepared)?;
+    // Publish the helper before a new Quadlet can refer to it. The helper is
+    // deterministic tooling, not a configuration file; never replace custom code.
+    let commit = helper_stage.replace(TARGETS[4].1, snapshot.files[4].as_ref());
+    result.changed |= helper_stage.installed(TARGETS[4].1);
     commit?;
     check_cancel(cancel)?;
     verify_dirs(paths, &prepared)?;

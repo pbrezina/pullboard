@@ -12,6 +12,17 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 QUADLET = ROOT / 'deploy/systemd/pullboard.container'
+CA_HELPER = ROOT / 'scripts/prepare-ca-bundle.sh'
+CA_CANDIDATES = [
+    '/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem',
+    '/etc/ssl/certs/ca-certificates.crt',
+    '/etc/ssl/ca-bundle.pem',
+    '/etc/ssl/cert.pem',
+]
+CA_PRESTART = (
+    '/bin/sh "%h/.config/pullboard/prepare-ca-bundle.sh" '
+    '"%h/.config/pullboard/ca" ' + ' '.join(CA_CANDIDATES)
+)
 GENERATOR = next((path for path in [
     '/usr/lib/systemd/system-generators/podman-system-generator',
     '/usr/libexec/podman/quadlet',
@@ -125,6 +136,138 @@ else:
         self.assertIn('Configuration file does not exist.', result.stderr)
 
 
+class CaBundleTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='pullboard-ca-')
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        self.destination = self.directory / 'config with spaces' / 'ca'
+        self.target = self.destination / 'ca-certificates.crt'
+        self.candidates = [self.directory / f'bundle-{index}' for index in range(4)]
+        self.environment = dict(os.environ)
+
+    def helper(self, candidates=None):
+        return subprocess.run(
+            ['sh', str(CA_HELPER), str(self.destination),
+             *map(str, self.candidates if candidates is None else candidates)],
+            env=self.environment, capture_output=True, text=True, timeout=10,
+        )
+
+    def test_each_candidate_can_supply_the_bundle(self):
+        for index, candidate in enumerate(self.candidates):
+            with self.subTest(location=CA_CANDIDATES[index]):
+                candidate.write_bytes(b'synthetic public trust bundle\n')
+                result = self.helper()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertEqual(self.target.read_bytes(), candidate.read_bytes())
+                self.assertEqual(self.target.stat().st_mode & 0o777, 0o644)
+                self.assertEqual(self.destination.stat().st_mode & 0o777, 0o700)
+                candidate.unlink()
+
+    def test_first_readable_nonempty_regular_bundle_wins(self):
+        self.candidates[0].touch()
+        self.candidates[1].mkdir()
+        self.candidates[2].write_text('first usable bundle\n')
+        self.candidates[3].write_text('later bundle\n')
+        result = self.helper()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.target.read_bytes(), self.candidates[2].read_bytes())
+        self.candidates[0].write_text('preferred bundle\n')
+        result = self.helper()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.target.read_bytes(), self.candidates[0].read_bytes())
+
+    @unittest.skipIf(os.geteuid() == 0, 'root bypasses unreadable-file permissions')
+    def test_unreadable_bundle_is_skipped(self):
+        self.candidates[0].write_text('unreadable bundle\n')
+        self.candidates[0].chmod(0)
+        self.addCleanup(self.candidates[0].chmod, 0o600)
+        self.candidates[1].write_text('readable bundle\n')
+        result = self.helper()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.target.read_bytes(), self.candidates[1].read_bytes())
+
+    def test_system_bundle_symlinks_are_allowed_and_refresh_on_every_run(self):
+        self.candidates[0].symlink_to(self.candidates[1])
+        self.candidates[1].write_text('old system trust\n')
+        result = self.helper()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.target.read_text(), 'old system trust\n')
+        self.candidates[1].write_text('new system trust\n')
+        result = self.helper()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.target.read_text(), 'new system trust\n')
+        self.assertFalse(self.target.is_symlink())
+
+    def test_existing_ca_directory_is_kept_private(self):
+        self.candidates[0].write_text('system trust\n')
+        self.destination.mkdir(parents=True)
+        self.destination.chmod(0o777)
+        result = self.helper()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.destination.stat().st_mode & 0o777, 0o700)
+
+    def test_missing_or_empty_bundles_fail_without_creating_a_directory(self):
+        self.candidates[0].touch()
+        result = self.helper()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('No readable, nonempty system CA bundle found', result.stderr)
+        self.assertFalse(self.destination.exists())
+
+    def test_missing_bundles_never_silently_reuse_a_stale_copy(self):
+        self.destination.mkdir(parents=True)
+        self.target.write_text('previous trust\n')
+        result = self.helper()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.target.read_text(), 'previous trust\n')
+
+    def test_copy_permission_and_publication_failures_preserve_the_previous_copy(self):
+        commands = self.directory / 'commands'
+        commands.mkdir()
+        self.environment['PATH'] = str(commands) + os.pathsep + os.environ['PATH']
+        self.candidates[0].write_text('new trust\n')
+        self.destination.mkdir(parents=True)
+        self.target.write_text('previous trust\n')
+        for command in ['mktemp', 'cat', 'chmod', 'mv']:
+            with self.subTest(command=command):
+                fake = commands / command
+                fake.write_text('#!/bin/sh\nexit 1\n')
+                fake.chmod(0o700)
+                result = self.helper()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.target.read_text(), 'previous trust\n')
+                self.assertEqual(list(self.destination.iterdir()), [self.target])
+                fake.unlink()
+
+    def test_unwritable_destination_fails(self):
+        self.candidates[0].write_text('system trust\n')
+        self.destination.parent.mkdir()
+        self.destination.write_text('not a directory\n')
+        result = self.helper()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.destination.read_text(), 'not a directory\n')
+
+    def test_directory_and_output_symlinks_are_not_followed(self):
+        self.candidates[0].write_text('system trust\n')
+        self.destination.parent.mkdir()
+        outside = self.directory / 'outside'
+        outside.mkdir()
+        self.destination.symlink_to(outside, target_is_directory=True)
+        result = self.helper()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.destination.unlink()
+        self.destination.mkdir()
+        other_file = outside / 'unrelated'
+        other_file.write_text('unrelated user data\n')
+        self.target.symlink_to(other_file)
+        result = self.helper()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.target.is_symlink())
+        self.assertEqual(other_file.read_text(), 'unrelated user data\n')
+
+
 class QuadletTests(unittest.TestCase):
     def assert_container_command(self, command):
         arguments = []
@@ -145,9 +288,23 @@ class QuadletTests(unittest.TestCase):
                     'ghcr.io/pbrezina/pullboard:latest')
 
     def test_graphical_session_policy_and_no_keyring_integration(self):
-        unit = configparser.ConfigParser(interpolation=None)
+        unit = configparser.ConfigParser(interpolation=None, strict=False)
         unit.optionxform = str
         unit.read(QUADLET)
+        counts = {}
+        section = None
+        for line in QUADLET.read_text().splitlines():
+            if line.startswith('['):
+                section = line
+            elif '=' in line and not line.startswith('#'):
+                key = (section, line.split('=', 1)[0])
+                counts[key] = counts.get(key, 0) + 1
+        # Only volumes may repeat; ConfigParser must not hide additional bus env
+        # or pre-start commands behind its last-value representation.
+        self.assertEqual(
+            {key: count for key, count in counts.items() if count > 1},
+            {('[Container]', 'Volume'): 2},
+        )
         self.assertEqual(unit.sections(), ['Unit', 'Container', 'Service', 'Install'])
         self.assertEqual(dict(unit['Unit']), {
             'Description': 'PullBoard local dashboard',
@@ -156,6 +313,7 @@ class QuadletTests(unittest.TestCase):
         })
         self.assertEqual(dict(unit['Install']), {'WantedBy': 'graphical-session.target'})
         self.assertEqual(dict(unit['Service']), {
+            'ExecStartPre': CA_PRESTART,
             'Restart': 'on-failure', 'RestartSec': '10', 'TimeoutStartSec': '900',
         })
         # An exact allowlist also guards against adding session bus mounts/env or auto-update timers.
@@ -164,11 +322,18 @@ class QuadletTests(unittest.TestCase):
             'Image': 'ghcr.io/pbrezina/pullboard:latest',
             'Pull': 'newer',
             'PublishPort': '127.0.0.1:3333:8080',
-            'Volume': '%h/.config/pullboard/config.yaml:/app/config.yaml:ro,Z',
+            'Volume': '%h/.config/pullboard/ca/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro,Z',
+            'Environment': 'SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt',
             'UserNS': 'keep-id', 'User': '%U', 'Group': '%G',
             'ReadOnly': 'true', 'DropCapability': 'all', 'NoNewPrivileges': 'true',
             'Tmpfs': '/data:rw,nosuid,nodev,noexec,size=64m,mode=0700,U',
         })
+        self.assertEqual(
+            [line.removeprefix('Volume=') for line in QUADLET.read_text().splitlines()
+             if line.startswith('Volume=')],
+            ['%h/.config/pullboard/config.yaml:/app/config.yaml:ro,Z',
+             '%h/.config/pullboard/ca/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro,Z'],
+        )
 
     @unittest.skipUnless(GENERATOR, 'Podman Quadlet generator unavailable')
     def test_generator_emits_graphical_session_service(self):
@@ -188,6 +353,13 @@ class QuadletTests(unittest.TestCase):
             command = next(line.removeprefix('ExecStart=') for line in generated.splitlines()
                            if line.startswith('ExecStart='))
             self.assert_container_command(command)
+            for volume in [
+                '%h/.config/pullboard/config.yaml:/app/config.yaml:ro,Z',
+                '%h/.config/pullboard/ca/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro,Z',
+            ]:
+                self.assertIn(volume, shlex.split(command))
+            self.assertIn('SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt', command)
+            self.assertIn('ExecStartPre=' + CA_PRESTART, generated)
             self.assertIn('PartOf=graphical-session.target', generated)
             self.assertNotIn('DBUS_SESSION_BUS_ADDRESS', generated)
 

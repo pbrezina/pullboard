@@ -197,17 +197,30 @@ fn rendered_policy_matches_supplied_template_except_port_and_channel() {
 #[test]
 fn previous_exact_templates_remain_recognized_but_customizations_do_not() {
     for channel in [Channel::Stable, Channel::Nightly] {
-        let legacy = render_quadlet(4567, channel)
-            .unwrap()
-            .replace("ContainerName=pullboard\n", "");
-        assert_eq!(template_settings(&legacy), Some((4567, channel)));
-        for custom in [
-            legacy.replace("ReadOnly=true", "ReadOnly=false"),
-            legacy.replace("[Container]\n", "[Container]\nContainerName=custom\n"),
+        let previous = render_template(LEGACY_TEMPLATE, 4567, channel);
+        assert!(!previous.contains("ca-certificates.crt"));
+        for legacy in [
+            previous.clone(),
+            previous.replace("ContainerName=pullboard\n", ""),
         ] {
-            assert_eq!(template_settings(&custom), None);
+            assert_eq!(template_settings(&legacy), Some((4567, channel)));
+            for custom in [
+                legacy.replace("ReadOnly=true", "ReadOnly=false"),
+                legacy.replace("[Container]\n", "[Container]\nContainerName=custom\n"),
+                format!("{legacy}\n# user customization\n"),
+            ] {
+                assert_eq!(template_settings(&custom), None);
+            }
         }
     }
+    // A partial CA-policy edit was never a supported legacy template.
+    assert_eq!(
+        template_settings(&TEMPLATE.replace(
+            "Environment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n",
+            ""
+        )),
+        None
+    );
 }
 
 #[tokio::test]
@@ -222,7 +235,8 @@ async fn running_legacy_container_can_upgrade_on_its_occupied_port() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let rendered = render_quadlet(port, channel).unwrap();
-        let legacy = rendered.replace("ContainerName=pullboard\n", "");
+        let legacy = render_template(LEGACY_TEMPLATE, port, channel)
+            .replace("ContainerName=pullboard\n", "");
         write_private(&paths.quadlet(), &legacy);
         let mut installer = installer(paths.clone());
         installer.runner.present.store(true, Ordering::SeqCst);
@@ -263,6 +277,7 @@ async fn running_legacy_container_can_upgrade_on_its_occupied_port() {
         assert!(report.files_saved && report.http_ready, "{report:?}");
         assert!(report.failure.is_none());
         assert_eq!(fs::read_to_string(paths.quadlet()).unwrap(), rendered);
+        assert_eq!(fs::read_to_string(paths.ca_helper()).unwrap(), CA_HELPER);
         assert_eq!(
             fs::read_to_string(paths.quadlet_backup()).unwrap(),
             if save_only_first { rendered } else { legacy }
@@ -343,12 +358,15 @@ async fn save_only_preserves_arbitrary_serialized_yaml_and_private_permissions()
             && !report.source_refresh_complete
     );
     assert_eq!(fs::read_to_string(paths.config()).unwrap(), yaml);
-    for path in [paths.config(), paths.quadlet()] {
+    for path in [paths.config(), paths.quadlet(), paths.ca_helper()] {
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
     }
+    assert_eq!(fs::read_to_string(paths.ca_helper()).unwrap(), CA_HELPER);
+    // Install-only writes tooling but must not execute the startup helper.
+    assert!(!paths.home().join(".config/pullboard/ca").exists());
     for dir in [
         ".config",
         ".config/pullboard",
@@ -498,6 +516,8 @@ async fn replaces_existing_files_with_exactly_one_private_previous_version() {
     write_private(&paths.quadlet(), TEMPLATE);
     write_private(&paths.config_backup(), "previous: secret-zero\n");
     write_private(&paths.quadlet_backup(), "old quadlet backup\n");
+    write_private(&paths.ca_helper(), CA_HELPER);
+    fs::set_permissions(paths.ca_helper(), fs::Permissions::from_mode(0o644)).unwrap();
     let installer = installer(paths.clone());
     let cancel = CancellationToken::new();
     let state = installer.inspect(paths.clone(), &cancel).await.unwrap();
@@ -528,7 +548,90 @@ async fn replaces_existing_files_with_exactly_one_private_previous_version() {
             0o600
         );
     }
+    assert_eq!(
+        fs::metadata(paths.ca_helper())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
     assert_no_stages(&paths);
+}
+
+#[tokio::test]
+async fn upgrades_previous_named_quadlet_and_installs_ca_helper() {
+    for channel in [Channel::Stable, Channel::Nightly] {
+        let (_temp, paths) = home();
+        let port = free_port();
+        let legacy = render_template(LEGACY_TEMPLATE, port, channel);
+        write_private(&paths.quadlet(), &legacy);
+        let installer = installer(paths.clone());
+        let cancel = CancellationToken::new();
+        let state = installer.inspect(paths.clone(), &cancel).await.unwrap();
+        assert_eq!(state.existing_port, Some(port));
+        assert_eq!(state.existing_channel, Some(channel));
+        let report = installer
+            .install(
+                &state,
+                "jira: null\n",
+                port,
+                channel,
+                false,
+                &cancel,
+                |_| {},
+            )
+            .await;
+        assert!(report.files_saved && report.failure.is_none(), "{report:?}");
+        assert_eq!(fs::read_to_string(paths.quadlet_backup()).unwrap(), legacy);
+        assert_eq!(
+            fs::read_to_string(paths.quadlet()).unwrap(),
+            render_quadlet(port, channel).unwrap()
+        );
+        assert_eq!(fs::read_to_string(paths.ca_helper()).unwrap(), CA_HELPER);
+    }
+}
+
+#[tokio::test]
+async fn custom_or_externally_changed_ca_helper_is_never_overwritten() {
+    for after_inspection in [false, true] {
+        let (_temp, paths) = home();
+        write_private(&paths.config(), "original: config\n");
+        let installer = installer(paths.clone());
+        let cancel = CancellationToken::new();
+        let state = if after_inspection {
+            Some(installer.inspect(paths.clone(), &cancel).await.unwrap())
+        } else {
+            None
+        };
+        write_private(&paths.ca_helper(), "# custom user work\n");
+        if let Some(state) = state {
+            let report = installer
+                .install(
+                    &state,
+                    "replacement: config\n",
+                    free_port(),
+                    Channel::Stable,
+                    false,
+                    &cancel,
+                    |_| {},
+                )
+                .await;
+            assert!(report.failure.is_some() && !report.files_saved);
+        } else {
+            assert!(installer.inspect(paths.clone(), &cancel).await.is_err());
+        }
+        assert_eq!(
+            fs::read_to_string(paths.ca_helper()).unwrap(),
+            "# custom user work\n"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.config()).unwrap(),
+            "original: config\n"
+        );
+        assert!(!paths.quadlet().exists());
+        assert_no_stages(&paths);
+    }
 }
 
 #[tokio::test]
@@ -673,6 +776,7 @@ async fn rejects_symlink_components_destinations_and_backup_links() {
         ".config",
         ".config/pullboard/config.yaml",
         ".config/pullboard/config.yaml.bak",
+        ".config/pullboard/prepare-ca-bundle.sh",
         ".config/containers/systemd/pullboard.container",
     ] {
         let (_temp, paths) = home();
@@ -699,7 +803,7 @@ async fn rejects_symlink_components_destinations_and_backup_links() {
 
 #[tokio::test]
 async fn rejects_hardlinked_files_world_writable_directories_and_custom_quadlets() {
-    for kind in [0, 1, 2] {
+    for kind in [0, 1, 2, 3] {
         let (_temp, paths) = home();
         write_private(&paths.config(), "secret: original");
         match kind {
@@ -709,10 +813,14 @@ async fn rejects_hardlinked_files_world_writable_directories_and_custom_quadlets
                 fs::Permissions::from_mode(0o777),
             )
             .unwrap(),
-            _ => write_private(
+            2 => write_private(
                 &paths.quadlet(),
                 &TEMPLATE.replace("ReadOnly=true", "ReadOnly=false"),
             ),
+            _ => {
+                write_private(&paths.ca_helper(), CA_HELPER);
+                fs::hard_link(paths.ca_helper(), paths.home().join("linked-helper")).unwrap();
+            }
         }
         let installer = installer(paths.clone());
         assert!(

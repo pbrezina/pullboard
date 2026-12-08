@@ -388,18 +388,30 @@ before installation. Installation writes:
 
 - `~/.config/pullboard/config.yaml` — the single configuration, including literal secrets;
 - `~/.config/containers/systemd/pullboard.container` — rootless, hardened Quadlet;
-- one previous-version `.bak` beside each replaced file. **Config backups contain secrets too.**
+- `~/.config/pullboard/prepare-ca-bundle.sh` — managed startup tooling, invoked by `/bin/sh`;
+- one previous-version `.bak` beside replaced YAML/Quadlet files. **Config backups contain secrets too.**
 
 Files/backups are owner-only (0600); newly created private directories are 0700.
 Comments need not survive serialization. Symlinks, external edits, unrelated custom
 units and unverifiable existing containers are refused rather than silently
 overwritten. Setup verifies that the service is generated from its supported Quadlet.
+Previous official Quadlets, with or without their explicit container name, are
+recognized and upgraded; custom units or modified CA helpers remain protected.
 Existing systemd drop-ins, including desktop resource policies and user/admin
 overrides, are preserved and continue to apply; their presence does not block setup.
 No automatic plaintext fallback is provided for existing keyring references;
 the disposable setup has no native keyring service support. Use the separate
 [restricted bridge guide](keyring-container.md) for a deliberate manual keyring deployment.
 Do not weaken permissions or upload YAML/backups to troubleshoot.
+
+Each service start/restart detects a readable, nonempty host CA bundle at the
+[documented distribution paths](quickstart.md#graphical-session-service-podman),
+copies it atomically to `~/.config/pullboard/ca/ca-certificates.crt`, and mounts only
+that dedicated copy read-only with an SELinux container label. The CA directory
+is created privately at startup, not by **Install only**. System trust files are
+never relabeled; no private keys are copied and TLS verification remains enabled.
+No available bundle or any copy/publication failure stops startup rather than
+silently using stale trust. Restart after host trust changes to refresh the copy.
 
 **Install and start** pulls the selected image, reloads the user manager and starts
 the generated service (or restarts an existing one after confirmation). **Install

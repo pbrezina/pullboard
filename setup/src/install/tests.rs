@@ -21,6 +21,7 @@ struct FakeRunner {
     hold_old_invocation: bool,
     skip_generation: bool,
     container_inventory: &'static str,
+    pasta_help: &'static str,
 }
 impl FakeRunner {
     fn new(paths: Paths) -> Self {
@@ -37,6 +38,7 @@ impl FakeRunner {
             hold_old_invocation: false,
             skip_generation: false,
             container_inventory: "[]",
+            pasta_help: "--dns-host ADDR\n--dns-forward ADDR\n",
         }
     }
     fn calls(&self) -> Vec<Command> {
@@ -68,6 +70,8 @@ impl CommandRunner for FakeRunner {
         let stdout = match command {
             Command::PodmanInfo => r#"{"host":{"security":{"rootless":true},"cgroupVersion":"v2"}}"#.into(),
             Command::QuadletVersion => "quadlet 5.4.0".into(),
+            Command::PastaHelp => self.pasta_help.into(),
+            Command::ResolvedDns => String::new(),
             Command::UserManager => "257".into(),
             Command::GraphicalStatus => if self.graphical { "active" } else { "inactive" }.into(),
             Command::ServiceStatus => {
@@ -176,6 +180,8 @@ fn assert_no_stages(paths: &Paths) {
 fn rendered_policy_matches_supplied_template_except_port_and_channel() {
     assert_eq!(render_quadlet(3333, Channel::Stable).unwrap(), TEMPLATE);
     assert!(TEMPLATE.contains("\nContainerName=pullboard\n"));
+    assert!(TEMPLATE.contains("\nNetwork=pasta:--dns-host,127.0.0.53\n"));
+    assert!(TEMPLATE.contains("\nDNS=169.254.1.1\n"));
     let rendered = render_quadlet(4567, Channel::Nightly).unwrap();
     assert_eq!(
         rendered
@@ -200,6 +206,7 @@ fn previous_exact_templates_remain_recognized_but_customizations_do_not() {
         let previous = render_template(LEGACY_TEMPLATE, 4567, channel);
         assert!(!previous.contains("ca-certificates.crt"));
         for legacy in [
+            render_template(LEGACY_CA_TEMPLATE, 4567, channel),
             previous.clone(),
             previous.replace("ContainerName=pullboard\n", ""),
         ] {
@@ -221,6 +228,54 @@ fn previous_exact_templates_remain_recognized_but_customizations_do_not() {
         )),
         None
     );
+    // Partial DNS edits and extra direct resolvers must remain custom user work.
+    for custom in [
+        TEMPLATE.replace("DNS=169.254.1.1\n", ""),
+        TEMPLATE.replace("Network=pasta:--dns-host,127.0.0.53\n", ""),
+        TEMPLATE.replace("DNS=169.254.1.1\n", "DNS=169.254.1.1\nDNS=192.0.2.53\n"),
+    ] {
+        assert_eq!(template_settings(&custom), None);
+    }
+}
+
+#[tokio::test]
+async fn pre_dns_ca_installations_upgrade_with_private_backups_and_unchanged_settings() {
+    for channel in [Channel::Stable, Channel::Nightly] {
+        let (_temp, paths) = home();
+        let port = free_port();
+        let previous = render_template(LEGACY_CA_TEMPLATE, port, channel);
+        let yaml = "preserve: literal-secret\n";
+        write_private(&paths.quadlet(), &previous);
+        write_private(&paths.config(), yaml);
+        write_private(&paths.ca_helper(), CA_HELPER);
+        let installer = installer(paths.clone());
+        let cancel = CancellationToken::new();
+        let state = installer.inspect(paths.clone(), &cancel).await.unwrap();
+        assert_eq!(state.existing_port, Some(port));
+        assert_eq!(state.existing_channel, Some(channel));
+        let report = installer
+            .install(&state, yaml, port, channel, false, &cancel, |_| {})
+            .await;
+        assert!(report.files_saved && report.failure.is_none(), "{report:?}");
+        assert!(!report.service_job_requested);
+        assert_eq!(
+            fs::read_to_string(paths.quadlet()).unwrap(),
+            render_quadlet(port, channel).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(paths.quadlet_backup()).unwrap(),
+            previous
+        );
+        assert_eq!(fs::read_to_string(paths.config()).unwrap(), yaml);
+        assert_eq!(fs::read_to_string(paths.config_backup()).unwrap(), yaml);
+        assert_eq!(fs::read_to_string(paths.ca_helper()).unwrap(), CA_HELPER);
+        for path in [paths.quadlet_backup(), paths.config_backup()] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -326,6 +381,65 @@ async fn missing_prerequisite_is_actionable_sanitized_and_never_provisioned() {
     assert!(!error.to_string().contains("SECRET_TOKEN"));
     assert!(!paths.home().join(".config").exists());
     assert_eq!(installer.runner.calls(), [Command::PodmanInfo]);
+}
+
+#[tokio::test]
+async fn missing_pasta_or_resolved_fails_before_writes_or_service_changes() {
+    for (command, expected) in [
+        (Command::PastaHelp, "pasta"),
+        (Command::ResolvedDns, "127.0.0.53:53"),
+    ] {
+        let (_temp, paths) = home();
+        let mut installer = installer(paths.clone());
+        installer.runner.fail = Some(command);
+        let error = installer
+            .inspect(paths.clone(), &CancellationToken::new())
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(expected));
+        assert!(!error.to_string().contains("SECRET_TOKEN"));
+        assert!(!paths.home().join(".config").exists());
+        assert_eq!(installer.runner.calls().last(), Some(&command));
+        assert!(!installer.runner.calls().iter().any(|c| matches!(
+            c,
+            Command::Reload | Command::Start | Command::Restart | Command::Pull(_)
+        )));
+    }
+}
+
+#[tokio::test]
+async fn older_pasta_is_rejected_without_installing_or_exposing_output() {
+    let (_temp, paths) = home();
+    let mut installer = installer(paths.clone());
+    installer.runner.pasta_help = "--dns-forward ADDR\nSECRET_TOKEN\n";
+    let error = installer
+        .inspect(paths.clone(), &CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("update the passt/pasta"));
+    assert!(!error.to_string().contains("SECRET_TOKEN"));
+    assert!(!paths.home().join(".config").exists());
+    assert_eq!(installer.runner.calls().last(), Some(&Command::PastaHelp));
+}
+
+#[tokio::test]
+async fn dns_prerequisite_checks_honor_cancellation_without_writing() {
+    for command in [Command::PastaHelp, Command::ResolvedDns] {
+        let (_temp, paths) = home();
+        let mut installer = installer(paths.clone());
+        let cancel = CancellationToken::new();
+        installer.runner.cancel_at = Some((command, cancel.clone()));
+        let error = installer
+            .inspect(paths.clone(), &cancel)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error, CANCELLED);
+        assert!(!paths.home().join(".config").exists());
+        assert_eq!(installer.runner.calls().last(), Some(&command));
+    }
 }
 
 #[tokio::test]

@@ -278,6 +278,10 @@ class QuadletTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index('--name') + 1], 'pullboard')
         self.assertEqual(arguments[arguments.index('--publish') + 1], '127.0.0.1:3333:8080')
         self.assertEqual(arguments[arguments.index('--user') + 1], '%U:%G')
+        self.assertEqual(arguments[arguments.index('--network') + 1],
+                         'pasta:--dns-host,127.0.0.53')
+        self.assertEqual(arguments[arguments.index('--dns') + 1], '169.254.1.1')
+        self.assertEqual(arguments.count('--dns'), 1)
 
     def test_generated_command_accepts_split_and_equals_options(self):
         for separator in [' ', '=']:
@@ -285,6 +289,8 @@ class QuadletTests(unittest.TestCase):
                 self.assert_container_command(
                     f'/usr/bin/podman run --name{separator}pullboard --pull{separator}newer '
                     f'--publish{separator}127.0.0.1:3333:8080 --user{separator}%U:%G '
+                    f'--network{separator}pasta:--dns-host,127.0.0.53 '
+                    f'--dns{separator}169.254.1.1 '
                     'ghcr.io/pbrezina/pullboard:latest')
 
     def test_graphical_session_policy_and_no_keyring_integration(self):
@@ -321,6 +327,8 @@ class QuadletTests(unittest.TestCase):
             'ContainerName': 'pullboard',
             'Image': 'ghcr.io/pbrezina/pullboard:latest',
             'Pull': 'newer',
+            'Network': 'pasta:--dns-host,127.0.0.53',
+            'DNS': '169.254.1.1',
             'PublishPort': '127.0.0.1:3333:8080',
             'Volume': '%h/.config/pullboard/ca/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro,Z',
             'Environment': 'SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt',

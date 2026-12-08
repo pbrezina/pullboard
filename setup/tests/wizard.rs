@@ -2125,6 +2125,8 @@ async fn protected_inspection_preserves_existing_channel_port_mode_and_advanced_
                 Command::GraphicalStatus => "active",
                 Command::ContainerInventory => "[]",
                 Command::QuadletVersion | Command::UserManager => "available",
+                Command::PastaHelp => "--dns-host ADDR\n--dns-forward ADDR\n",
+                Command::ResolvedDns => "",
                 _ => panic!("inspection must never modify anything"),
             };
             Ok(CommandOutput {

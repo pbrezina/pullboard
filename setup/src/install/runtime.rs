@@ -2,7 +2,12 @@ use super::{
     CANCELLED, Command, CommandOutput, CommandRunner, InstallError, MAX_FILE, Paths,
     ReadinessProbe, SourceStatus, SourceSummary, check_cancel,
 };
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 use tokio::{io::AsyncReadExt, process::Command as Process};
 use tokio_util::sync::CancellationToken;
 
@@ -17,8 +22,45 @@ impl CommandRunner for SystemRunner {
         cancel: &CancellationToken,
     ) -> Result<CommandOutput, InstallError> {
         check_cancel(cancel)?;
+        let started = Instant::now();
         let (program, args) = invocation(command)?;
-        run_bounded(program, &args, timeout, cancel).await
+        let mut output = run_bounded(program, &args, timeout, cancel).await?;
+        if command == Command::ResolvedDns && output.success {
+            output.success = tcp_listener_available(
+                SocketAddr::from((Ipv4Addr::new(127, 0, 0, 53), 53)),
+                timeout.saturating_sub(started.elapsed()),
+                cancel,
+            )
+            .await?;
+        }
+        Ok(output)
+    }
+}
+
+pub(super) fn supports_dns_forwarding(help: &str) -> bool {
+    ["--dns-host", "--dns-forward"].into_iter().all(|option| {
+        help.split_whitespace().any(|word| {
+            word == option
+                || word
+                    .strip_prefix(option)
+                    .is_some_and(|s| s.starts_with('='))
+        })
+    })
+}
+
+/// Check the local stub listener, not an upstream name or a credentialed service.
+async fn tcp_listener_available(
+    address: SocketAddr,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<bool, InstallError> {
+    check_cancel(cancel)?;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(CANCELLED),
+        result = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(address)) => {
+            Ok(matches!(result, Ok(Ok(_))))
+        }
     }
 }
 
@@ -80,6 +122,11 @@ async fn run_bounded(
 fn invocation(command: Command) -> Result<(&'static str, Vec<&'static str>), InstallError> {
     Ok(match command {
         Command::PodmanInfo => ("podman", vec!["--remote=false", "info", "--format=json"]),
+        Command::PastaHelp => ("pasta", vec!["--help"]),
+        Command::ResolvedDns => (
+            "systemctl",
+            vec!["is-active", "--quiet", "systemd-resolved.service"],
+        ),
         Command::QuadletVersion => {
             let generator = [
                 "/usr/libexec/podman/quadlet",
@@ -414,6 +461,8 @@ mod tests {
     fn commands_never_enable_or_shell_or_linger() {
         for command in [
             Command::PodmanInfo,
+            Command::PastaHelp,
+            Command::ResolvedDns,
             Command::UserManager,
             Command::ServiceStatus,
             Command::GraphicalStatus,
@@ -427,17 +476,75 @@ mod tests {
             Command::Restart,
         ] {
             let (program, args) = invocation(command).unwrap();
-            assert!(matches!(program, "podman" | "systemctl"));
+            assert!(matches!(program, "podman" | "systemctl" | "pasta"));
             assert!(
                 !args
                     .iter()
                     .any(|v| matches!(*v, "enable" | "sudo" | "enable-linger"))
             );
-            if program == "systemctl" {
+            if program == "systemctl" && command != Command::ResolvedDns {
                 assert!(args.contains(&"--user"));
             }
         }
     }
+
+    #[test]
+    fn dns_checks_only_inspect_pasta_and_the_system_resolver_service() {
+        assert_eq!(
+            invocation(Command::PastaHelp).unwrap(),
+            ("pasta", vec!["--help"])
+        );
+        assert_eq!(
+            invocation(Command::ResolvedDns).unwrap(),
+            (
+                "systemctl",
+                vec!["is-active", "--quiet", "systemd-resolved.service"]
+            )
+        );
+        for help in [
+            "--dns-host ADDR\n--dns-forward ADDR",
+            "--dns-host=ADDR --dns-forward=ADDR",
+        ] {
+            assert!(supports_dns_forwarding(help));
+        }
+        for help in [
+            "",
+            "--dns-forward ADDR",
+            "--dns-host ADDR",
+            "--dns-hostile ADDR --dns-forward ADDR",
+            "--dns-host ADDR --dns-forwarding ADDR",
+        ] {
+            assert!(!supports_dns_forwarding(help));
+        }
+    }
+
+    #[tokio::test]
+    async fn stub_availability_requires_a_listener_and_honors_cancellation() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        assert!(
+            tcp_listener_available(address, Duration::from_secs(1), &cancel)
+                .await
+                .unwrap()
+        );
+        drop(listener);
+        assert!(
+            !tcp_listener_available(address, Duration::from_secs(1), &cancel)
+                .await
+                .unwrap()
+        );
+        cancel.cancel();
+        assert_eq!(
+            tcp_listener_available(address, Duration::from_secs(1), &cancel)
+                .await
+                .err(),
+            Some(CANCELLED)
+        );
+    }
+
     #[test]
     fn source_errors_are_not_exposed_and_unknown_states_fail_closed() {
         let value = serde_json::json!({"state":"idle","sources":[{"source_id":"jira","status":"error","error":"SECRET_TOKEN"}]});

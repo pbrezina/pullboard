@@ -16,6 +16,12 @@ Already install these using your distribution's instructions:
 
 - Rootless local Podman, cgroup v2 and the Podman **Quadlet generator**. Confirm
   `podman --remote=false info` works as your ordinary user; a remote engine is not supported.
+- Pasta (usually packaged as `passt`) with `--dns-host` and `--dns-forward` support,
+  and an active host `systemd-resolved` with its DNS stub listening at `127.0.0.53:53`.
+  Setup checks the pasta help, resolver service and stub TCP listener before saving
+  files. It does not enable services or change host DNS. Hosts without these
+  prerequisites can use the [manual container path](quickstart.md) with an
+  administrator-reviewed DNS arrangement instead.
 - systemd with a working user manager: `systemctl --user status` must reach it.
   A graphical desktop that manages `graphical-session.target` is needed for verified
   graphical-login autostart. SSH/terminal-only sessions are not graphical sessions.
@@ -397,6 +403,7 @@ units and unverifiable existing containers are refused rather than silently
 overwritten. Setup verifies that the service is generated from its supported Quadlet.
 Previous official Quadlets, with or without their explicit container name, are
 recognized and upgraded; custom units or modified CA helpers remain protected.
+This includes the previous host-CA Quadlet without explicit DNS forwarding.
 Existing systemd drop-ins, including desktop resource policies and user/admin
 overrides, are preserved and continue to apply; their presence does not block setup.
 No automatic plaintext fallback is provided for existing keyring references;
@@ -412,6 +419,13 @@ is created privately at startup, not by **Install only**. System trust files are
 never relabeled; no private keys are copied and TLS verification remains enabled.
 No available bundle or any copy/publication failure stops startup rather than
 silently using stale trust. Restart after host trust changes to refresh the copy.
+
+The managed Quadlet routes DNS exclusively through pasta's `169.254.1.1` forwarder
+to the host's `systemd-resolved` stub at `127.0.0.53`. This preserves the host's
+VPN/split-DNS routing instead of copying corporate and home resolver addresses
+into a flat competing list. There is no hardcoded corporate/public resolver or
+direct fallback. The host resolver must remain available while PullBoard runs;
+see [DNS operation and checks](quickstart.md#host-dns-and-vpn-split-dns).
 
 **Install and start** pulls the selected image, reloads the user manager and starts
 the generated service (or restarts an existing one after confirmation). **Install

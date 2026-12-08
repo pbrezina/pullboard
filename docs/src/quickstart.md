@@ -2,7 +2,8 @@
 
 ## Recommended: setup wizard
 
-For Linux x86-64 with rootless Podman, Quadlet and user systemd already installed:
+For Linux x86-64 with rootless Podman, Quadlet, user systemd, supported pasta and
+the host `systemd-resolved` DNS stub already available (see [prerequisites](setup.md#before-starting)):
 
 ```sh
 curl --fail --location --proto '=https' --proto-redir '=https' \
@@ -183,6 +184,61 @@ an existing owner-only (mode 600) `~/.config/pullboard/config.yaml`, mounted
 read-only at `/app/config.yaml`. Use the container server settings above; a missing
 file fails startup. Prepare credentials as literal YAML values: this unit does
 **not** expose a keyring bridge or the desktop session bus.
+
+### Host DNS and VPN split DNS
+
+The supplied Quadlet requires pasta with `--dns-host`/`--dns-forward` support and
+an active host `systemd-resolved` with the DNS stub listening at `127.0.0.53:53`.
+Its fixed container-network settings are:
+
+```ini
+[Container]
+Network=pasta:--dns-host,127.0.0.53
+DNS=169.254.1.1
+```
+
+DNS flows from the container to pasta's `169.254.1.1` forwarder, then to the host's
+`127.0.0.53` stub. These are forwarding/stub addresses, **not** fixed corporate or
+public DNS servers. Resolved continues to select the appropriate resolver using
+the host's current VPN and per-domain policy. No direct upstream fallback resolver
+is added; if resolved becomes unavailable, upstream name resolution fails rather
+than bypassing that policy.
+
+Merely copying host nameserver addresses loses split-DNS routing. In particular,
+the Alpine container's resolver can query multiple servers concurrently, letting
+a home router's NXDOMAIN compete with a valid corporate reply. Setting container
+DNS directly to `127.0.0.53` is not equivalent: it addresses the container's own
+loopback, not the host.
+
+Setup checks these prerequisites without changing host DNS or starting/enabling
+system services. For a manual installation, check `pasta --help`,
+`systemctl is-active systemd-resolved.service` and the stub listener first. A running
+service alone is insufficient when its stub listener is disabled. Hosts without
+these prerequisites need a deliberately configured manual networking path; do not
+use host networking or publish PullBoard beyond loopback to work around DNS.
+
+Rerun current setup to upgrade an unmodified previous official Quadlet, keeping
+its port/channel and a private backup. For a manually maintained unit, preserve
+customizations, add the two settings above, then apply them with:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart pullboard.service
+podman exec pullboard cat /etc/resolv.conf
+podman exec pullboard getent hosts github.com
+```
+
+The container must list only `nameserver 169.254.1.1` (search domains may remain).
+Also check `getent hosts` for your actual internal forge while connected to the
+required VPN. These checks use no tokens. DNS success does not prove TLS trust,
+credential permissions or a complete source refresh.
+
+This policy applies to the managed Quadlet, not the generic foreground `make run`
+helper or Docker path. For an equivalent direct Podman invocation on a supported
+host, add `--network=pasta:--dns-host,127.0.0.53 --dns=169.254.1.1` to the command
+before the image name. It is not a Docker networking option.
+
+### Host certificate trust
 
 Setup also installs the managed CA startup helper. When installing the Quadlet
 manually from a repository checkout, install that helper first:

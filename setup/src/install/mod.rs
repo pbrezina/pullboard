@@ -23,6 +23,7 @@ const TEMPLATE: &str = include_str!("../../../deploy/systemd/pullboard.container
 // Frozen previous policy: changing the current template must not make genuine
 // older installations look like unrelated custom user work.
 const LEGACY_TEMPLATE: &str = include_str!("legacy.container");
+const LEGACY_CA_TEMPLATE: &str = include_str!("legacy-ca.container");
 const CA_HELPER: &str = include_str!("../../../scripts/prepare-ca-bundle.sh");
 const MAX_FILE: usize = 1024 * 1024;
 
@@ -133,6 +134,7 @@ fn template_settings(text: &str) -> Option<(u16, Channel)> {
             render_quadlet(port, *c).is_ok_and(|rendered| {
                 let legacy = render_template(LEGACY_TEMPLATE, port, *c);
                 rendered == text
+                    || render_template(LEGACY_CA_TEMPLATE, port, *c) == text
                     || legacy == text
                     || legacy.replace("ContainerName=pullboard\n", "") == text
             })
@@ -224,6 +226,8 @@ pub struct InstallReport {
 pub enum Command {
     PodmanInfo,
     QuadletVersion,
+    PastaHelp,
+    ResolvedDns,
     UserManager,
     ServiceStatus,
     GraphicalStatus,
@@ -315,6 +319,24 @@ impl<R: CommandRunner, P: ReadinessProbe> Installer<R, P> {
             Command::QuadletVersion,
             cancel,
             "Quadlet is unavailable; install a Podman package with user Quadlet support manually",
+        )
+        .await?;
+        let pasta = self
+            .required(
+                Command::PastaHelp,
+                cancel,
+                "pasta is unavailable; install a passt/pasta package supporting --dns-host before setup",
+            )
+            .await?;
+        if !runtime::supports_dns_forwarding(&pasta.stdout) {
+            return Err(InstallError(
+                "pasta lacks --dns-host/--dns-forward support; update the passt/pasta package before setup",
+            ));
+        }
+        self.required(
+            Command::ResolvedDns,
+            cancel,
+            "systemd-resolved with a listening DNS stub at 127.0.0.53:53 is required; configure host DNS manually or use the manual container path",
         )
         .await?;
         self.required(

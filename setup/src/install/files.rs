@@ -2,7 +2,7 @@
 //! EXCHANGE validates the displaced inode before accepting a replacement; NOREPLACE
 //! protects absent destinations. Existing bytes are backed up privately, never logged.
 
-use super::{CA_HELPER, InstallError, MAX_FILE, Paths, check_cancel};
+use super::{CA_HELPER, InstallError, MAX_FILE, MAX_TOOL, Paths, UPDATE_SERVICE, check_cancel};
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
 use std::{
     cell::Cell,
@@ -14,19 +14,24 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const DIRS: [&str; 5] = [
+const DIRS: [&str; 7] = [
     "",
     ".config",
     ".config/pullboard",
     ".config/containers",
     ".config/containers/systemd",
+    ".config/systemd",
+    ".config/systemd/user",
 ];
-const TARGETS: [(usize, &str); 5] = [
+const TARGETS: [(usize, &str); 8] = [
     (2, "config.yaml"),
     (4, "pullboard.container"),
     (2, "config.yaml.bak"),
     (4, "pullboard.container.bak"),
     (2, "prepare-ca-bundle.sh"),
+    (2, "pullboard-update"),
+    (6, "pullboard-update.service"),
+    (2, "deployment.json"),
 ];
 const INVALID: InstallError = InstallError(
     "installation path is unsafe, not owned by this user, linked, or writable by another user",
@@ -117,13 +122,39 @@ impl Snapshot {
                 None => Ok(None),
             })
             .collect::<Result<_, _>>()?;
-        if files[4]
-            .as_ref()
-            .is_some_and(|saved| saved.contents != CA_HELPER.as_bytes())
-        {
+        if files[4].as_ref().is_some_and(|saved| {
+            saved.contents != CA_HELPER.as_bytes()
+                && !files[7]
+                    .as_ref()
+                    .and_then(|f| serde_json::from_slice::<serde_json::Value>(&f.contents).ok())
+                    .is_some_and(|state| {
+                        state["bootstrap_helper_hash"].as_str()
+                            == Some(crate::deployment::hash(&saved.contents).as_str())
+                    })
+        }) {
             return Err(InstallError(
                 "existing CA startup helper is custom or unsupported; preserve it and resolve manually before setup",
             ));
+        }
+        if files[6].as_ref().is_some_and(|f| {
+            f.contents != UPDATE_SERVICE.as_bytes()
+                && !files[7].as_ref().is_some_and(|state| {
+                    crate::deployment::service_is_managed(&state.contents, &f.contents)
+                })
+        }) {
+            return Err(InstallError(
+                "the existing update service is custom; preserve it and resolve manually",
+            ));
+        }
+        if let Some(tool) = &files[5] {
+            let state = files[7].as_ref().ok_or(InstallError(
+                "existing updater has no managed deployment state",
+            ))?;
+            if !crate::deployment::tool_is_managed(&state.contents, &tool.contents) {
+                return Err(InstallError(
+                    "the existing updater is custom or changed; preserve it and resolve manually",
+                ));
+            }
         }
         Ok(Self { dirs, files })
     }
@@ -132,6 +163,25 @@ impl Snapshot {
     }
     pub(super) fn quadlet_text(&self) -> Result<Option<String>, InstallError> {
         self.text(1)
+    }
+    pub(super) fn deployment_settings(&self, unit: &str) -> Option<(u16, super::Channel)> {
+        crate::deployment::managed_settings(&self.files[7].as_ref()?.contents, unit)
+    }
+    pub(super) fn preserved_quadlet(&self, port: u16, channel: super::Channel) -> Option<String> {
+        let previous = self.quadlet_text().ok()??;
+        let (old_port, old_channel) = self.deployment_settings(&previous)?;
+        if channel != old_channel
+            || !previous.lines().any(|l| {
+                l.strip_prefix("Image=")
+                    .is_some_and(crate::deployment::pinned)
+            })
+        {
+            return None;
+        }
+        Some(previous.replace(
+            &format!("PublishPort=127.0.0.1:{old_port}:8080"),
+            &format!("PublishPort=127.0.0.1:{port}:8080"),
+        ))
     }
     fn text(&self, index: usize) -> Result<Option<String>, InstallError> {
         self.files[index]
@@ -241,6 +291,11 @@ fn create_dir(home: &File, relative: &str, changed: &mut bool) -> Result<File, I
 }
 
 fn read_file(dir: &File, name: &str) -> Result<Option<SavedFile>, InstallError> {
+    let limit = if name == "pullboard-update" {
+        MAX_TOOL
+    } else {
+        MAX_FILE
+    };
     let fd = match fs::openat(
         dir,
         name,
@@ -257,17 +312,17 @@ fn read_file(dir: &File, name: &str) -> Result<Option<SavedFile>, InstallError> 
         || metadata.nlink() != 1
         || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.mode() & 0o022 != 0
-        || metadata.len() > MAX_FILE as u64
+        || metadata.len() > limit as u64
     {
         return Err(INVALID);
     }
     let fingerprint = Fingerprint::of(&file)?;
     let mut contents = Vec::new();
     (&file)
-        .take((MAX_FILE + 1) as u64)
+        .take((limit + 1) as u64)
         .read_to_end(&mut contents)
         .map_err(|_| IO)?;
-    if contents.len() > MAX_FILE || Fingerprint::of(&file)? != fingerprint {
+    if contents.len() > limit || Fingerprint::of(&file)? != fingerprint {
         return Err(CONFLICT);
     }
     Ok(Some(SavedFile {
@@ -285,6 +340,9 @@ struct Stage {
 }
 impl Stage {
     fn new(directory: &File, contents: &[u8]) -> Result<Self, InstallError> {
+        Self::with_mode(directory, contents, 0o600)
+    }
+    fn with_mode(directory: &File, contents: &[u8], mode: u32) -> Result<Self, InstallError> {
         for _ in 0..64 {
             let name = format!(
                 ".pullboard-setup-{}-{}",
@@ -303,7 +361,7 @@ impl Stage {
             };
             let mut file = File::from(fd);
             // fchmod makes the desired mode independent of the calling process's umask.
-            fs::fchmod(&file, Mode::from_raw_mode(0o600)).map_err(|_| IO)?;
+            fs::fchmod(&file, Mode::from_raw_mode(mode)).map_err(|_| IO)?;
             let stage = Self {
                 directory: directory.try_clone().map_err(|_| IO)?,
                 name,
@@ -407,6 +465,7 @@ pub(super) fn save(
     snapshot: &Snapshot,
     yaml: &str,
     quadlet: &str,
+    updater: &[u8],
     cancel: &CancellationToken,
 ) -> SaveResult {
     let mut result = SaveResult {
@@ -415,15 +474,17 @@ pub(super) fn save(
         changed: false,
         result: Ok(()),
     };
-    result.result = save_inner(paths, snapshot, yaml, quadlet, cancel, &mut result);
+    result.result = save_inner(paths, snapshot, yaml, quadlet, updater, cancel, &mut result);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_inner(
     paths: &Paths,
     snapshot: &Snapshot,
     yaml: &str,
     quadlet: &str,
+    updater: &[u8],
     cancel: &CancellationToken,
     result: &mut SaveResult,
 ) -> Result<(), InstallError> {
@@ -441,6 +502,7 @@ fn save_inner(
     check_cancel(cancel)?;
     let config_dir = create_dir(&home, DIRS[2], &mut result.changed)?;
     let quadlet_dir = create_dir(&home, DIRS[4], &mut result.changed)?;
+    let service_dir = create_dir(&home, DIRS[6], &mut result.changed)?;
     let prepared = Snapshot::inspect(paths)?;
     // Existing directories must retain their original inodes; only absent ones may appear.
     if snapshot
@@ -455,6 +517,17 @@ fn save_inner(
     let config_stage = Stage::new(&config_dir, yaml.as_bytes())?;
     let quadlet_stage = Stage::new(&quadlet_dir, quadlet.as_bytes())?;
     let helper_stage = Stage::new(&config_dir, CA_HELPER.as_bytes())?;
+    let updater_stage = Stage::with_mode(&config_dir, updater, 0o700)?;
+    let service_stage = Stage::new(&service_dir, UPDATE_SERVICE.as_bytes())?;
+    let state = crate::deployment::installation_state(
+        quadlet,
+        updater,
+        snapshot.files[7].as_ref().map(|f| f.contents.as_slice()),
+    );
+    if state.len() > MAX_FILE {
+        return Err(IO);
+    }
+    let state_stage = Stage::new(&config_dir, &state)?;
     let config_backup = snapshot.files[0]
         .as_ref()
         .map(|f| Stage::new(&config_dir, &f.contents))
@@ -480,6 +553,9 @@ fn save_inner(
     let commit = config_stage.replace(TARGETS[0].1, snapshot.files[0].as_ref());
     result.config = config_stage.installed(TARGETS[0].1);
     commit?;
+    updater_stage.replace(TARGETS[5].1, snapshot.files[5].as_ref())?;
+    service_stage.replace(TARGETS[6].1, snapshot.files[6].as_ref())?;
+    state_stage.replace(TARGETS[7].1, snapshot.files[7].as_ref())?;
     check_cancel(cancel)?;
     verify_dirs(paths, &prepared)?;
     // Publish the helper before a new Quadlet can refer to it. The helper is
@@ -501,4 +577,170 @@ fn verify_dirs(paths: &Paths, expected: &Snapshot) -> Result<(), InstallError> {
         return Err(CONFLICT);
     }
     Ok(())
+}
+
+pub(crate) fn updater_asset() -> Result<Vec<u8>, InstallError> {
+    let executable = std::env::current_exe().map_err(|_| IO)?;
+    let parent = executable.parent().ok_or(IO)?;
+    let directory = File::from(fs::open(parent, flags(), Mode::empty()).map_err(|_| IO)?);
+    let asset = read_file(&directory, "pullboard-update")?.ok_or(InstallError(
+        "verified sibling pullboard-update executable is missing; download both setup assets",
+    ))?;
+    if !crate::deployment::valid_tool(&asset.contents) {
+        return Err(InstallError(
+            "the sibling updater is not a supported Linux x86-64 executable",
+        ));
+    }
+    Ok(asset.contents)
+}
+
+const MANAGED: [(usize, &str); 5] = [
+    (4, "pullboard.container"),
+    (2, "deployment.json"),
+    (2, "pullboard-update"),
+    (6, "pullboard-update.service"),
+    (2, "deployment-pending.json"),
+];
+
+/// Locked, descriptor-relative deployment files. Deliberately never opens application YAML.
+pub(crate) struct DeploymentFiles {
+    paths: Paths,
+    home: File,
+    directories: Vec<Option<Identity>>,
+    files: Vec<Option<SavedFile>>,
+}
+
+impl DeploymentFiles {
+    pub(crate) fn open(paths: Paths) -> Result<Self, InstallError> {
+        let home = open_home(paths.home())?;
+        fs::flock(&home, fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| InstallError("setup or another deployment update is in progress"))?;
+        let handles = DIRS
+            .iter()
+            .map(|p| open_dir(&home, p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let directories = handles
+            .iter()
+            .map(|h| h.as_ref().map(Identity::of).transpose())
+            .collect::<Result<_, _>>()?;
+        let files = MANAGED
+            .iter()
+            .map(|(index, name)| {
+                handles[*index]
+                    .as_ref()
+                    .map(|d| read_file(d, name))
+                    .transpose()
+                    .map(Option::flatten)
+            })
+            .collect::<Result<_, _>>()?;
+        if let Some(directory) = &handles[4] {
+            reject_custom(directory, &["pullboard.container.d", "container.d"])?;
+        }
+        if let Some(directory) = &handles[6] {
+            reject_custom(
+                directory,
+                &["pullboard.service", "pullboard.service.d", "service.d"],
+            )?;
+        }
+        Ok(Self {
+            paths,
+            home,
+            directories,
+            files,
+        })
+    }
+
+    pub(crate) fn read(&self, index: usize) -> Option<&[u8]> {
+        self.files[index].as_ref().map(|f| f.contents.as_slice())
+    }
+
+    pub(crate) fn ensure_unchanged(&self) -> Result<(), InstallError> {
+        for (index, (directory, name)) in MANAGED.iter().enumerate() {
+            let directory = self.directory(*directory)?;
+            if read_file(&directory, name)? != self.files[index] {
+                return Err(CONFLICT);
+            }
+        }
+        Ok(())
+    }
+
+    fn directory(&self, index: usize) -> Result<File, InstallError> {
+        let directory = open_dir(&self.home, DIRS[index])?.ok_or(INVALID)?;
+        if Some(Identity::of(&directory)?) != self.directories[index] {
+            return Err(CONFLICT);
+        }
+        // Detect parent replacements as well as a changed leaf directory.
+        for (path, expected) in DIRS.iter().zip(&self.directories) {
+            if open_dir(&self.home, path)?
+                .as_ref()
+                .map(Identity::of)
+                .transpose()?
+                != *expected
+            {
+                return Err(CONFLICT);
+            }
+        }
+        Ok(directory)
+    }
+
+    pub(crate) fn write(&mut self, index: usize, bytes: &[u8]) -> Result<(), InstallError> {
+        if bytes.len() > if index == 2 { MAX_TOOL } else { MAX_FILE } {
+            return Err(IO);
+        }
+        let (dir, name) = MANAGED[index];
+        let directory = self.directory(dir)?;
+        let stage = Stage::with_mode(&directory, bytes, if index == 2 { 0o700 } else { 0o600 })?;
+        stage.replace(name, self.files[index].as_ref())?;
+        self.files[index] = read_file(&directory, name)?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_journal(&mut self) -> Result<(), InstallError> {
+        let directory = self.directory(2)?;
+        if read_file(&directory, MANAGED[4].1)? != self.files[4] {
+            return Err(CONFLICT);
+        }
+        if self.files[4].is_some() {
+            fs::unlinkat(&directory, MANAGED[4].1, AtFlags::empty()).map_err(|_| IO)?;
+            directory.sync_all().map_err(|_| IO)?;
+            self.files[4] = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn generation(&self, id: &str, helper: &[u8]) -> Result<(), InstallError> {
+        if !crate::deployment::hex_digest(id) {
+            return Err(INVALID);
+        }
+        let mut changed = false;
+        let path = format!(".config/pullboard/deployments/{id}");
+        let directory = create_dir(&self.home, &path, &mut changed)?;
+        match read_file(&directory, "prepare-ca-bundle.sh")? {
+            Some(file) if file.contents == helper => Ok(()),
+            Some(_) => Err(CONFLICT),
+            None => Stage::new(&directory, helper)?.replace("prepare-ca-bundle.sh", None),
+        }
+    }
+
+    pub(crate) fn home(&self) -> &Path {
+        self.paths.home()
+    }
+
+    pub(crate) fn helper_matches(&self, generation: Option<&str>, expected: &str) -> bool {
+        if !crate::deployment::hex_digest(expected) {
+            return false;
+        }
+        let relative = match generation {
+            Some(id) if crate::deployment::hex_digest(id) => {
+                format!(".config/pullboard/deployments/{id}")
+            }
+            Some(_) => return false,
+            None => ".config/pullboard".into(),
+        };
+        open_dir(&self.home, &relative)
+            .ok()
+            .flatten()
+            .and_then(|directory| read_file(&directory, "prepare-ca-bundle.sh").ok().flatten())
+            .is_some_and(|file| crate::deployment::hash(&file.contents) == expected)
+    }
 }

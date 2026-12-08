@@ -4,8 +4,8 @@
 //! copied verbatim and deliberately never included in Debug, errors, or progress.
 #![forbid(unsafe_code)]
 
-mod files;
-mod runtime;
+pub(crate) mod files;
+pub(crate) mod runtime;
 #[cfg(test)]
 mod tests;
 
@@ -24,8 +24,12 @@ const TEMPLATE: &str = include_str!("../../../deploy/systemd/pullboard.container
 // older installations look like unrelated custom user work.
 const LEGACY_TEMPLATE: &str = include_str!("legacy.container");
 const LEGACY_CA_TEMPLATE: &str = include_str!("legacy-ca.container");
+const LEGACY_DNS_TEMPLATE: &str = include_str!("legacy-dns.container");
 const CA_HELPER: &str = include_str!("../../../scripts/prepare-ca-bundle.sh");
+pub(crate) const UPDATE_SERVICE: &str =
+    include_str!("../../../deploy/systemd/pullboard-update.service");
 const MAX_FILE: usize = 1024 * 1024;
+pub(crate) const MAX_TOOL: usize = 64 * 1024 * 1024;
 
 /// Fixed host locations; callers cannot select arbitrary installation targets.
 #[derive(Clone, Debug)]
@@ -108,6 +112,14 @@ pub fn render_quadlet(port: u16, channel: Channel) -> Result<String, InstallErro
 fn render_template(template: &str, port: u16, channel: Channel) -> String {
     template
         .replace("ghcr.io/pbrezina/pullboard:latest", channel.image())
+        .replace(
+            "# PullBoard update channel: stable",
+            if channel == Channel::Stable {
+                "# PullBoard update channel: stable"
+            } else {
+                "# PullBoard update channel: nightly"
+            },
+        )
         .replace("127.0.0.1:3333:8080", &format!("127.0.0.1:{port}:8080"))
 }
 
@@ -134,6 +146,7 @@ fn template_settings(text: &str) -> Option<(u16, Channel)> {
             render_quadlet(port, *c).is_ok_and(|rendered| {
                 let legacy = render_template(LEGACY_TEMPLATE, port, *c);
                 rendered == text
+                    || render_template(LEGACY_DNS_TEMPLATE, port, *c) == text
                     || render_template(LEGACY_CA_TEMPLATE, port, *c) == text
                     || legacy == text
                     || legacy.replace("ContainerName=pullboard\n", "") == text
@@ -248,6 +261,12 @@ pub struct CommandOutput {
 
 /// Injection boundary for unit tests. Implementations must honor cancellation and timeout.
 pub trait CommandRunner: Send + Sync {
+    /// Read the separately packaged sibling executable, never copy the disposable wizard.
+    fn updater_executable(&self) -> Result<Vec<u8>, InstallError> {
+        Err(InstallError(
+            "the verified sibling pullboard-update executable is missing; download both setup assets",
+        ))
+    }
     fn run(
         &self,
         command: Command,
@@ -289,7 +308,7 @@ impl<R: CommandRunner, P: ReadinessProbe> Installer<R, P> {
         Self {
             runner,
             probe,
-            wait: Duration::from_secs(120),
+            wait: Duration::from_secs(900),
             poll: Duration::from_secs(1),
         }
     }
@@ -306,7 +325,11 @@ impl<R: CommandRunner, P: ReadinessProbe> Installer<R, P> {
             .await
             .map_err(|_| InstallError("file inspection failed"))??;
         let existing_config = snapshot.config_text()?;
-        let existing_settings = snapshot.quadlet_text()?.map(|text| template_settings(&text).ok_or(InstallError("existing Quadlet is custom or unsupported; preserve it and resolve manually before setup"))).transpose()?;
+        let existing_settings = snapshot.quadlet_text()?.map(|text| {
+            template_settings(&text)
+                .or_else(|| snapshot.deployment_settings(&text))
+                .ok_or(InstallError("existing Quadlet is custom or unsupported; preserve it and resolve manually before setup"))
+        }).transpose()?;
         let existing_port = existing_settings.map(|(port, _)| port);
         let existing_channel = existing_settings.map(|(_, channel)| channel);
         self.required(Command::PodmanInfo, cancel, "Podman is unavailable or rootless Podman cannot run; install/configure Podman manually").await.and_then(|o| {
@@ -484,7 +507,11 @@ impl<R: CommandRunner, P: ReadinessProbe> Installer<R, P> {
                 "serialized configuration is empty or exceeds the 1 MiB installation limit",
             ));
         }
-        let quadlet = render_quadlet(port, channel)?;
+        let quadlet = state
+            .snapshot
+            .preserved_quadlet(port, channel)
+            .unwrap_or(render_quadlet(port, channel)?);
+        let updater = self.runner.updater_executable()?;
         self.check_port(state, port, cancel).await?;
         require_settled(&self.service(&state.paths, cancel).await?)?;
         self.check_container(state.quadlet_exists, cancel).await?;
@@ -495,7 +522,7 @@ impl<R: CommandRunner, P: ReadinessProbe> Installer<R, P> {
         let yaml = yaml.to_owned();
         let file_cancel = cancel.clone();
         let saved = tokio::task::spawn_blocking(move || {
-            files::save(&paths, &snapshot, &yaml, &quadlet, &file_cancel)
+            files::save(&paths, &snapshot, &yaml, &quadlet, &updater, &file_cancel)
         })
         .await
         .map_err(|_| {

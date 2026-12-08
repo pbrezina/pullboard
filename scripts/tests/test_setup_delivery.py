@@ -20,6 +20,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = ROOT / 'scripts/pullboard-setup.sh'
 ASSET = 'pullboard-setup-linux-x86_64.gz'
+UPDATE_ASSET = 'pullboard-update-linux-x86_64.gz'
 SPEC = importlib.util.spec_from_file_location(
     'setup_dependencies', ROOT / 'scripts/check-setup-dependencies.py')
 DEPENDENCIES = importlib.util.module_from_spec(SPEC)
@@ -90,7 +91,10 @@ sys.exit(int(os.environ['MOCK_EXIT']))
         path.chmod(0o700)
 
     def manifest(self, checksum):
-        (self.fixtures / 'SHA256SUMS').write_text(f'{checksum}  {ASSET}\n')
+        updater = gzip.compress(b'synthetic updater fixture, never executed', mtime=0)
+        (self.fixtures / UPDATE_ASSET).write_bytes(updater)
+        (self.fixtures / 'SHA256SUMS').write_text(
+            f'{checksum}  {ASSET}\n{hashlib.sha256(updater).hexdigest()}  {UPDATE_ASSET}\n')
 
     def launch(self, *arguments, terminal=True, shell='sh', piped=False):
         if not terminal:
@@ -154,6 +158,7 @@ sys.exit(int(os.environ['MOCK_EXIT']))
         self.assertEqual(requests, [
             'https://github.com/pbrezina/pullboard/releases/latest/download/SHA256SUMS',
             f'https://github.com/pbrezina/pullboard/releases/latest/download/{ASSET}',
+            f'https://github.com/pbrezina/pullboard/releases/latest/download/{UPDATE_ASSET}',
         ])
         self.assertFalse(Path(executed['binary']).exists())
         self.assert_cleaned()
@@ -252,6 +257,13 @@ sys.exit(int(os.environ['MOCK_EXIT']))
         result = self.launch()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Checksum mismatch', result.stdout)
+        self.assertFalse(self.result.exists())
+        self.assert_cleaned()
+
+    def test_tampered_updater_is_rejected_before_the_wizard_runs(self):
+        (self.fixtures / UPDATE_ASSET).write_bytes(b'tampered updater')
+        result = self.launch()
+        self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.result.exists())
         self.assert_cleaned()
 
@@ -404,6 +416,9 @@ class PackagingTests(unittest.TestCase):
             payload = b'#!/bin/sh\nexit 0\n'
             binary.write_bytes(payload)
             binary.chmod(0o700)
+            updater = directory / 'pullboard-update'
+            updater.write_bytes(b'synthetic separate updater executable')
+            updater.chmod(0o700)
             output = directory / 'release assets'
             result = subprocess.run(
                 ['sh', str(ROOT / 'scripts/package-setup.sh'), str(binary), str(output)],
@@ -411,7 +426,8 @@ class PackagingTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual({path.name for path in output.iterdir()},
-                             {ASSET, 'pullboard-setup.sh', 'SHA256SUMS', 'setup-sizes.txt'})
+                              {ASSET, UPDATE_ASSET, 'pullboard-setup.sh', 'SHA256SUMS', 'setup-sizes.txt'})
+            self.assertEqual(gzip.decompress((output / UPDATE_ASSET).read_bytes()), updater.read_bytes())
             self.assertEqual(gzip.decompress((output / ASSET).read_bytes()), payload)
             self.assertEqual(binary.read_bytes(), payload)
             self.assertEqual((output / 'pullboard-setup.sh').read_bytes(), LAUNCHER.read_bytes())
@@ -491,7 +507,7 @@ class PublisherTests(unittest.TestCase):
         self.output = self.directory / 'output'
         self.assets = self.directory / 'setup-release'
         self.assets.mkdir()
-        for name in [ASSET, 'pullboard-setup.sh', 'SHA256SUMS', 'setup-sizes.txt']:
+        for name in [ASSET, UPDATE_ASSET, 'pullboard-setup.sh', 'SHA256SUMS', 'setup-sizes.txt']:
             (self.assets / name).write_text('synthetic test data, not a release artifact')
         self.environment = dict(
             os.environ, PATH=str(self.commands) + os.pathsep + os.environ['PATH'],
@@ -515,8 +531,10 @@ elif name == 'gh' and args[:2] == ['release', 'view']:
     sys.exit(0 if os.environ['MOCK_RELEASE_EXISTS'] else 1)
 elif os.environ['MOCK_FAIL'] and os.environ['MOCK_FAIL'] in args:
     sys.exit(1)
+elif name == 'docker' and args[0] == 'inspect':
+    print('ghcr.io/pbrezina/pullboard@sha256:' + 'a' * 64)
 '''
-        for name in ['git', 'docker', 'gh']:
+        for name in ['git', 'docker', 'gh', 'cosign']:
             command = self.commands / name
             command.write_text(mock)
             command.chmod(0o700)
@@ -562,6 +580,13 @@ elif os.environ['MOCK_FAIL'] and os.environ['MOCK_FAIL'] in args:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_text(), 'published=true\n')
 
+    def test_signing_failure_never_publishes_setup_success(self):
+        self.environment['MOCK_FAIL'] = 'sign'
+        result = self.publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.calls('cosign')[0][:2], ['sign', '--yes'])
+
     def test_nightly_creation_is_prerelease_not_latest_and_uploads_predictable_assets(self):
         result = self.publish(assets=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -574,7 +599,7 @@ elif os.environ['MOCK_FAIL'] and os.environ['MOCK_FAIL'] in args:
         upload = calls[-1]
         self.assertEqual(upload[:3], ['release', 'upload', 'nightly'])
         self.assertEqual({Path(path).name for path in upload[3:-1]},
-                         {ASSET, 'pullboard-setup.sh', 'SHA256SUMS', 'setup-sizes.txt'})
+                         {ASSET, UPDATE_ASSET, 'pullboard-setup.sh', 'SHA256SUMS', 'setup-sizes.txt'})
         self.assertEqual(upload[-1], '--clobber')
 
     def test_existing_nightly_moves_source_tag_without_creating_second_release(self):

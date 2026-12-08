@@ -46,6 +46,9 @@ impl FakeRunner {
     }
 }
 impl CommandRunner for FakeRunner {
+    fn updater_executable(&self) -> Result<Vec<u8>, InstallError> {
+        Ok(b"synthetic updater fixture, never executed".to_vec())
+    }
     async fn run(
         &self,
         command: Command,
@@ -148,11 +151,17 @@ fn test_temp(prefix: &str) -> tempfile::TempDir {
         .unwrap()
 }
 fn free_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // Keep these brief "must be free" checks outside the kernel ephemeral pool
+    // used concurrently by the HTTP fixture servers and outgoing sockets.
+    static NEXT_PORT: AtomicUsize = AtomicUsize::new(10_000);
+    for _ in 0..20_000 {
+        let port =
+            u16::try_from(10_000 + NEXT_PORT.fetch_add(1, Ordering::Relaxed) % 20_000).unwrap();
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no unused fixture port available");
 }
 fn write_private(path: &Path, contents: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -190,7 +199,10 @@ fn rendered_policy_matches_supplied_template_except_port_and_channel() {
                 "ghcr.io/pbrezina/pullboard:latest"
             )
             .replace("127.0.0.1:4567:8080", "127.0.0.1:3333:8080"),
-        TEMPLATE
+        TEMPLATE.replace(
+            "# PullBoard update channel: stable",
+            "# PullBoard update channel: nightly"
+        )
     );
     assert!(render_quadlet(80, Channel::Stable).is_err());
     assert_eq!(template_settings(&rendered), Some((4567, Channel::Nightly)));
@@ -206,6 +218,7 @@ fn previous_exact_templates_remain_recognized_but_customizations_do_not() {
         let previous = render_template(LEGACY_TEMPLATE, 4567, channel);
         assert!(!previous.contains("ca-certificates.crt"));
         for legacy in [
+            render_template(LEGACY_DNS_TEMPLATE, 4567, channel),
             render_template(LEGACY_CA_TEMPLATE, 4567, channel),
             previous.clone(),
             previous.replace("ContainerName=pullboard\n", ""),
@@ -364,6 +377,92 @@ async fn inspection_creates_nothing_and_warns_outside_graphical_session() {
     assert!(!installer.runner.calls().iter().any(|c| matches!(
         c,
         Command::Reload | Command::Start | Command::Restart | Command::Pull(_)
+    )));
+}
+
+#[tokio::test]
+async fn save_only_edit_preserves_a_verified_pinned_generation_and_cached_helpers() {
+    let (_temporary, paths) = home();
+    let installer = installer(paths.clone());
+    let cancel = CancellationToken::new();
+    let port = free_port();
+    let state = installer.inspect(paths.clone(), &cancel).await.unwrap();
+    let report = installer
+        .install(
+            &state,
+            "private: fixture",
+            port,
+            Channel::Nightly,
+            false,
+            &cancel,
+            |_| {},
+        )
+        .await;
+    assert!(report.files_saved && report.failure.is_none());
+    let generation = "a".repeat(64);
+    let unit = render_quadlet(port, Channel::Nightly)
+        .unwrap()
+        .replace(
+            Channel::Nightly.image(),
+            &format!("ghcr.io/pbrezina/pullboard@sha256:{}", "b".repeat(64)),
+        )
+        .replace(
+            "%h/.config/pullboard/prepare-ca-bundle.sh",
+            &format!("%h/.config/pullboard/deployments/{generation}/prepare-ca-bundle.sh"),
+        );
+    let tool = std::fs::read(paths.home().join(".config/pullboard/pullboard-update")).unwrap();
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&crate::deployment::initial_state(&unit, &tool)).unwrap();
+    metadata["helper_generation"] = serde_json::json!(generation);
+    metadata["helper_hash"] = serde_json::json!(crate::deployment::hash(CA_HELPER.as_bytes()));
+    metadata["created_at"] = serde_json::json!("2026-12-08T00:00:00Z");
+    metadata["signature_verification"] = serde_json::json!("verified");
+    metadata["image_id"] = serde_json::json!(format!("sha256:{}", "c".repeat(64)));
+    write_private(
+        &paths.home().join(format!(
+            ".config/pullboard/deployments/{generation}/prepare-ca-bundle.sh"
+        )),
+        CA_HELPER,
+    );
+    write_private(&paths.quadlet(), &unit);
+    write_private(
+        &paths.home().join(".config/pullboard/deployment.json"),
+        &metadata.to_string(),
+    );
+    let state = installer.inspect(paths.clone(), &cancel).await.unwrap();
+    let next_port = free_port();
+    let report = installer
+        .install(
+            &state,
+            "private: updated",
+            next_port,
+            Channel::Nightly,
+            false,
+            &cancel,
+            |_| {},
+        )
+        .await;
+    assert!(report.files_saved && report.failure.is_none(), "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(paths.quadlet()).unwrap(),
+        unit.replace(
+            &format!("127.0.0.1:{port}:8080"),
+            &format!("127.0.0.1:{next_port}:8080")
+        )
+    );
+    let current: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(paths.home().join(".config/pullboard/deployment.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(current["helper_generation"], metadata["helper_generation"]);
+    assert_eq!(current["created_at"], metadata["created_at"]);
+    assert_eq!(
+        current["signature_verification"],
+        metadata["signature_verification"]
+    );
+    assert!(!installer.runner.calls().iter().any(|command| matches!(
+        command,
+        Command::Pull(_) | Command::Start | Command::Restart
     )));
 }
 
@@ -805,7 +904,7 @@ async fn cancellation_after_save_retains_configuration_without_starting() {
             },
         )
         .await;
-    assert!(report.cancelled && report.files_saved);
+    assert!(report.cancelled && report.files_saved, "{report:?}");
     assert!(!report.service_running && !report.http_ready);
     assert_eq!(
         fs::read_to_string(paths.config()).unwrap(),

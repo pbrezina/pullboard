@@ -5,10 +5,12 @@ edition = "2024"
 rust-version = "1.99"
 license = "GPL-3.0-or-later"
 description = "Disposable rootless Linux setup wizard for PullBoard"
+default-run = "pullboard-setup"
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 crossterm = "0.29"
 http = "1"
 pullboard-core = { path = "../crates/pullboard-core" }
@@ -17,6 +19,7 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
 rustix = { version = "1", features = ["fs", "process", "termios"] }
 serde_json = "1"
+sha2 = "0.10"
 serde_yaml = "0.9"
 tokio = { version = "1", features = ["process", "time", "io-util", "macros", "rt", "sync", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }

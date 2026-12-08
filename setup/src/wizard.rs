@@ -2244,6 +2244,7 @@ impl Wizard {
             p.say(&line);
         }
         p.say("Create/replace ~/.config/pullboard/config.yaml, ~/.config/containers/systemd/pullboard.container and the managed ~/.config/pullboard/prepare-ca-bundle.sh startup helper. Files/backups are private (0600); retain one previous YAML/Quadlet version; YAML comments may change. Each service start copies host CA trust into ~/.config/pullboard/ca for a read-only container mount.");
+        p.say("Also install the separate host updater and pullboard-update.service. Before normal starts, it maintains the selected publisher image's matching Quadlet/helpers/updater as your user. If cosign is available, signature verification must succeed; otherwise updates trust the fixed publisher registry over HTTPS with exact digest matching. This trusts publisher code on the host, not only inside a container. It preserves YAML/credentials and does not interrupt an already running session.");
         p.say("Choose an action to authorize these local writes and user-manager reload. Ctrl-C cancels without changes. Install only does not pull or start/restart a service.");
         Ok(p.select(
             "Install:",

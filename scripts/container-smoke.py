@@ -72,6 +72,14 @@ try:
     assert command('exec', name, 'id', '-u') == '10001'
     assert command('exec', name, 'cat', '/proc/1/comm') == 'pullboard'
     assert command('exec', name, 'stat', '-c', '%u:%g %a', '/data') == '10001:10001 700'
+    deployment = '/usr/share/pullboard/deployment/'
+    assert json.loads(command('exec', name, 'cat', deployment + 'deployment.json')) == {'protocol': 1}
+    template = command('exec', name, 'cat', deployment + 'pullboard.container')
+    assert 'Requires=pullboard-update.service' in template
+    assert 'Pull=never' in template
+    assert 'prepare the matching image' in command(
+        'exec', name, deployment + 'pullboard-update', '--help')
+    assert command('exec', name, 'cat', deployment + 'prepare-ca-bundle.sh').startswith('#!/bin/sh')
     health = json.loads(body)
     assert health['read_only_test_mode'] is True
     assert command('exec', name, 'pullboard', '--version') == 'pullboard ' + health['version']

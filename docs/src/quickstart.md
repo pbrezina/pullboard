@@ -3,7 +3,8 @@
 ## Recommended: setup wizard
 
 For Linux x86-64 with rootless Podman, Quadlet, user systemd, supported pasta and
-the host `systemd-resolved` DNS stub already available (see [prerequisites](setup.md#before-starting)):
+the host `systemd-resolved` DNS stub already available
+(see [prerequisites](setup.md#before-starting)):
 
 ```sh
 curl --fail --location --proto '=https' --proto-redir '=https' \
@@ -184,6 +185,10 @@ an existing owner-only (mode 600) `~/.config/pullboard/config.yaml`, mounted
 read-only at `/app/config.yaml`. Use the container server settings above; a missing
 file fails startup. Prepare credentials as literal YAML values: this unit does
 **not** expose a keyring bridge or the desktop session bus.
+Install the managed service through current setup: copying the Quadlet alone is
+not sufficient because the separate updater service, executable and initial
+managed baseline must be installed together. The foreground manual path above
+does not require managed maintenance.
 
 ### Host DNS and VPN split DNS
 
@@ -240,8 +245,8 @@ before the image name. It is not a Docker networking option.
 
 ### Host certificate trust
 
-Setup also installs the managed CA startup helper. When installing the Quadlet
-manually from a repository checkout, install that helper first:
+Setup also installs the managed CA startup helper. A separately maintained
+manual deployment can reuse that helper from a repository checkout:
 
 ```sh
 install -m 0600 scripts/prepare-ca-bundle.sh ~/.config/pullboard/prepare-ca-bundle.sh
@@ -280,12 +285,15 @@ target. It does not launch a browser; open <http://localhost:3333> yourself. On
 failure it restarts after ten seconds; explicitly stopping it does not trigger
 restart. It retains the foreground helper's hardening and temporary 64 MiB cache.
 
-Each service start, including restarts, checks
-`ghcr.io/pbrezina/pullboard:latest` using `Pull=newer`. A changed image is downloaded
-before the container starts. If the registry is unavailable, Podman can use its
-cached image; the first start needs a successful pull if no image is cached.
-Startup allows up to fifteen minutes for pulling. No update timer is needed, and
-there are no periodic update checks or update-driven restarts while it runs.
+Before normal starts, `pullboard-update.service` pulls the selected Stable/Nightly
+image, verifies its signature if cosign is available, installs its matching
+deployment and reloads the user manager. The container starts by exact digest
+with `Pull=never`, not an
+independently moving tag. A complete pinned cached deployment can be used if an
+update fails. Cosign is optional: absent means HTTPS/digest matching only; present
+means verification must succeed. First startup needs deployment assets. No timer or
+update-driven restart interrupts an existing session. See
+[managed startup updates](deployment-updates.md) for host-code trust and recovery.
 
 ## Ports, storage and updates
 

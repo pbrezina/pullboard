@@ -84,11 +84,13 @@ if [ "$nightly" = true ]; then
     base=https://github.com/pbrezina/pullboard/releases/download/nightly
 fi
 asset=pullboard-setup-linux-x86_64.gz
+update_asset=pullboard-update-linux-x86_64.gz
 umask 077
 temporary=$(mktemp -d "${TMPDIR:-/tmp}/pullboard-setup.XXXXXXXXXX") || fail 'Cannot create a private temporary directory.'
 cleanup() {
     rm -f "$temporary/$asset" "$temporary/SHA256SUMS" \
-        "$temporary/expected.sha256" "$temporary/pullboard-setup"
+        "$temporary/expected.sha256" "$temporary/pullboard-setup" \
+        "$temporary/$update_asset" "$temporary/pullboard-update"
     rmdir "$temporary" 2>/dev/null || :
 }
 trap cleanup 0
@@ -106,8 +108,10 @@ download() {
 printf '%s\n' 'Downloading PullBoard setup from GitHub Releases…' >&2
 download SHA256SUMS
 download "$asset"
+download "$update_asset"
 # Check only the fixed asset name, never paths supplied by the checksum manifest.
-awk -v name="$asset" '$2 == name { count++; checksum=$1 }
+for checked_asset in "$asset" "$update_asset"; do
+awk -v name="$checked_asset" '$2 == name { count++; checksum=$1 }
     END {
         if (count != 1 || length(checksum) != 64 || checksum ~ /[^0-9a-fA-F]/) exit 1;
         print checksum "  " name;
@@ -115,9 +119,13 @@ awk -v name="$asset" '$2 == name { count++; checksum=$1 }
     fail 'Invalid release checksum manifest. Nothing was executed; retry later.'
 (cd "$temporary" && sha256sum -c expected.sha256 >/dev/null 2>&1) ||
     fail 'Checksum mismatch. Nothing was executed; retry (a rolling release may be updating).'
+done
 gzip -dc "$temporary/$asset" > "$temporary/pullboard-setup" ||
     fail 'Cannot decompress the verified download. Nothing was executed.'
 chmod 700 "$temporary/pullboard-setup"
+gzip -dc "$temporary/$update_asset" > "$temporary/pullboard-update" ||
+    fail 'Cannot decompress the verified updater. Nothing was executed.'
+chmod 700 "$temporary/pullboard-update"
 # Piped launchers consume stdin; give the prompts their controlling terminal back.
 # An asynchronous child plus wait lets PID-directed signals interrupt the shell.
 child_pid=

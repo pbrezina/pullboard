@@ -22,6 +22,10 @@ Already install these using your distribution's instructions:
   files. It does not enable services or change host DNS. Hosts without these
   prerequisites can use the [manual container path](quickstart.md) with an
   administrator-reviewed DNS arrangement instead.
+- Optional: cosign for image signature verification. It is not a setup
+  prerequisite. Without it, startup updates trust the fixed publisher registry
+  over HTTPS and exact digest matching. If present, verification must succeed;
+  see [managed startup updates](deployment-updates.md).
 - systemd with a working user manager: `systemctl --user status` must reach it.
   A graphical desktop that manages `graphical-session.target` is needed for verified
   graphical-login autostart. SSH/terminal-only sessions are not graphical sessions.
@@ -57,10 +61,11 @@ choice. `--no-color` or `NO_COLOR=1` disables color. `sh … --help` prints laun
 help without downloading a binary; the executable also supports `--help`.
 
 The launcher downloads into a private `mktemp` directory, verifies the fixed
-compressed asset against `SHA256SUMS` **before** decompression/chmod/execution,
+compressed wizard and updater assets against `SHA256SUMS` **before** decompression/chmod/execution,
 restores `/dev/tty` stdin for the wizard, forwards quoted arguments and returns its
 exit status. It removes its downloads on exit, including handled cancellation.
-Neither it nor the binary is copied into `~/.local/bin`. An uncatchable kill or
+Neither launcher nor wizard is copied into `~/.local/bin`. The separate updater
+is installed only after final authorization. An uncatchable kill or
 power loss can leave the private temporary directory; remove that specific leftover
 directory after confirming no setup is running. Do not run setup as root.
 
@@ -68,19 +73,22 @@ Piping a launcher to `sh` executes code from this publisher. HTTPS and your trus
 the GitHub account/release are the trust boundary: a checksum from the same release
 detects corruption, **not independent publisher authenticity**. Review the launcher
 or download assets yourself if preferred. Release assets have predictable names:
-`pullboard-setup.sh`, `pullboard-setup-linux-x86_64.gz`, `SHA256SUMS`, and
-`setup-sizes.txt` (measured raw/compressed byte counts). After downloading all four
+`pullboard-setup.sh`, `pullboard-setup-linux-x86_64.gz`,
+`pullboard-update-linux-x86_64.gz`, `SHA256SUMS`, and
+`setup-sizes.txt` (measured wizard raw/compressed byte counts). After downloading all five
 from one versioned release into a private directory, verify before executing:
 
 ```sh
 sha256sum -c SHA256SUMS &&
   gzip -dc pullboard-setup-linux-x86_64.gz > pullboard-setup &&
-  chmod 700 pullboard-setup &&
+  gzip -dc pullboard-update-linux-x86_64.gz > pullboard-update &&
+  chmod 700 pullboard-setup pullboard-update &&
   ./pullboard-setup
 ```
 
 Delete the downloaded files afterward.
-A versioned wizard download does not pin the service image: Stable tracks `latest`.
+A versioned wizard selects a channel; maintenance pins each accepted deployment
+to the exact image digest selected from that channel.
 No fixed download-size claim is made; each build logs its actual sizes.
 
 ### Share team Jira settings, not credentials
@@ -395,17 +403,22 @@ before installation. Installation writes:
 - `~/.config/pullboard/config.yaml` — the single configuration, including literal secrets;
 - `~/.config/containers/systemd/pullboard.container` — rootless, hardened Quadlet;
 - `~/.config/pullboard/prepare-ca-bundle.sh` — managed startup tooling, invoked by `/bin/sh`;
+- `~/.config/pullboard/pullboard-update` — separate static host executable (0700);
+- `~/.config/systemd/user/pullboard-update.service` — startup maintenance oneshot;
+- `~/.config/pullboard/deployment.json` — private deployment baseline/hash bookkeeping;
 - one previous-version `.bak` beside replaced YAML/Quadlet files. **Config backups contain secrets too.**
 
-Files/backups are owner-only (0600); newly created private directories are 0700.
+Data files/backups are owner-only (0600); the updater is executable only by its
+owner (0700); newly created private directories are 0700.
 Comments need not survive serialization. Symlinks, external edits, unrelated custom
 units and unverifiable existing containers are refused rather than silently
 overwritten. Setup verifies that the service is generated from its supported Quadlet.
 Previous official Quadlets, with or without their explicit container name, are
 recognized and upgraded; custom units or modified CA helpers remain protected.
 This includes the previous host-CA Quadlet without explicit DNS forwarding.
-Existing systemd drop-ins, including desktop resource policies and user/admin
-overrides, are preserved and continue to apply; their presence does not block setup.
+External administrator/desktop systemd drop-ins are preserved when generated base
+unit ownership remains verifiable. Conflicting local Quadlet/service overrides in
+the protected installation paths are refused rather than overwritten.
 No automatic plaintext fallback is provided for existing keyring references;
 the disposable setup has no native keyring service support. Use the separate
 [restricted bridge guide](keyring-container.md) for a deliberate manual keyring deployment.
@@ -472,10 +485,13 @@ Fix missing prerequisites, registry access, occupied ports or user-manager error
 then reload/start as appropriate. A checksum mismatch runs nothing; retry after a
 rolling release finishes updating, never bypass verification.
 
-Every service start/restart checks the selected `latest`/`nightly` image with
-`Pull=newer`; a changed image is fetched before startup. A cached image can be used
-when the registry is unavailable; the first start needs a successful pull. There is
-no periodic updater or automatic restart while running. Graphical-session autostart
+Normal starts first run the update dependency, which authenticates the channel's
+candidate when cosign is available, installs matching deployment files and reloads
+systemd before starting its pinned image. Only complete cached pinned deployments qualify for offline
+fallback; first startup requires deployment assets and, if cosign is present, a
+valid signature. There is no periodic updater
+or automatic update-driven restart while running. See [maintenance](deployment-updates.md).
+Graphical-session autostart
 and logout behavior are described in the [container guide](quickstart.md#graphical-session-service-podman).
 
 The dashboard's **Switch to Live** confirmation is a temporary backend-wide override

@@ -274,7 +274,7 @@ class QuadletTests(unittest.TestCase):
         for argument in shlex.split(command):
             # Podman 4.x emits --user=UID:GID; newer generators split the value.
             arguments.extend(argument.split('=', 1) if argument.startswith('--') else [argument])
-        self.assertEqual(arguments[arguments.index('--pull') + 1], 'newer')
+        self.assertEqual(arguments[arguments.index('--pull') + 1], 'never')
         self.assertEqual(arguments[arguments.index('--name') + 1], 'pullboard')
         self.assertEqual(arguments[arguments.index('--publish') + 1], '127.0.0.1:3333:8080')
         self.assertEqual(arguments[arguments.index('--user') + 1], '%U:%G')
@@ -287,7 +287,7 @@ class QuadletTests(unittest.TestCase):
         for separator in [' ', '=']:
             with self.subTest(separator=separator):
                 self.assert_container_command(
-                    f'/usr/bin/podman run --name{separator}pullboard --pull{separator}newer '
+                    f'/usr/bin/podman run --name{separator}pullboard --pull{separator}never '
                     f'--publish{separator}127.0.0.1:3333:8080 --user{separator}%U:%G '
                     f'--network{separator}pasta:--dns-host,127.0.0.53 '
                     f'--dns{separator}169.254.1.1 '
@@ -316,6 +316,8 @@ class QuadletTests(unittest.TestCase):
             'Description': 'PullBoard local dashboard',
             'PartOf': 'graphical-session.target',
             'AssertPathExists': '%h/.config/pullboard/config.yaml',
+            'Requires': 'pullboard-update.service',
+            'After': 'pullboard-update.service',
         })
         self.assertEqual(dict(unit['Install']), {'WantedBy': 'graphical-session.target'})
         self.assertEqual(dict(unit['Service']), {
@@ -326,7 +328,7 @@ class QuadletTests(unittest.TestCase):
         self.assertEqual(dict(unit['Container']), {
             'ContainerName': 'pullboard',
             'Image': 'ghcr.io/pbrezina/pullboard:latest',
-            'Pull': 'newer',
+            'Pull': 'never',
             'Network': 'pasta:--dns-host,127.0.0.53',
             'DNS': '169.254.1.1',
             'PublishPort': '127.0.0.1:3333:8080',
@@ -369,7 +371,21 @@ class QuadletTests(unittest.TestCase):
             self.assertIn('SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt', command)
             self.assertIn('ExecStartPre=' + CA_PRESTART, generated)
             self.assertIn('PartOf=graphical-session.target', generated)
+            self.assertIn('Requires=pullboard-update.service', generated)
+            self.assertIn('After=pullboard-update.service', generated)
             self.assertNotIn('DBUS_SESSION_BUS_ADDRESS', generated)
+
+    def test_update_service_is_a_stable_nonrecursive_user_oneshot(self):
+        unit = configparser.ConfigParser(interpolation=None)
+        unit.optionxform = str
+        unit.read(ROOT / 'deploy/systemd/pullboard-update.service')
+        self.assertEqual(dict(unit['Service']), {
+            'Type': 'oneshot',
+            'ExecStart': '%h/.config/pullboard/pullboard-update',
+            'TimeoutStartSec': '900', 'UMask': '0077',
+        })
+        self.assertNotIn('Requires', unit['Unit'])
+        self.assertNotIn('After', unit['Unit'])
 
 
 if __name__ == '__main__':

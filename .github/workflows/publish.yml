@@ -23,6 +23,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -65,6 +66,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@v3
       - name: Publish the exact tested image
         id: publish
         shell: bash
@@ -83,6 +85,9 @@ jobs:
             [ -n "$tag" ] || continue
             docker tag localhost/pullboard:publish-candidate "$tag"
             docker push "$tag"
+            digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$tag")"
+            [[ "$digest" =~ ^ghcr\.io/pbrezina/pullboard@sha256:[0-9a-f]{64}$ ]] || exit 1
+            cosign sign --yes "$digest"
           done <<< "$IMAGE_TAGS"
           echo 'published=true' >> "$GITHUB_OUTPUT"
 

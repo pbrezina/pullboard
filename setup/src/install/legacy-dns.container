@@ -1,0 +1,32 @@
+# Rootless user Quadlet; application settings and literal credentials stay in YAML.
+[Unit]
+Description=PullBoard local dashboard
+PartOf=graphical-session.target
+AssertPathExists=%h/.config/pullboard/config.yaml
+
+[Container]
+ContainerName=pullboard
+Image=ghcr.io/pbrezina/pullboard:latest
+Pull=newer
+Network=pasta:--dns-host,127.0.0.53
+DNS=169.254.1.1
+PublishPort=127.0.0.1:3333:8080
+Volume=%h/.config/pullboard/config.yaml:/app/config.yaml:ro,Z
+Volume=%h/.config/pullboard/ca/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro,Z
+Environment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+UserNS=keep-id
+User=%U
+Group=%G
+ReadOnly=true
+DropCapability=all
+NoNewPrivileges=true
+Tmpfs=/data:rw,nosuid,nodev,noexec,size=64m,mode=0700,U
+
+[Service]
+ExecStartPre=/bin/sh "%h/.config/pullboard/prepare-ca-bundle.sh" "%h/.config/pullboard/ca" /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/certs/ca-certificates.crt /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=900
+
+[Install]
+WantedBy=graphical-session.target

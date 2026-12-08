@@ -15,6 +15,9 @@ use tokio_util::sync::CancellationToken;
 pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
+    fn updater_executable(&self) -> Result<Vec<u8>, InstallError> {
+        super::files::updater_asset()
+    }
     async fn run(
         &self,
         command: Command,
@@ -37,7 +40,7 @@ impl CommandRunner for SystemRunner {
     }
 }
 
-pub(super) fn supports_dns_forwarding(help: &str) -> bool {
+pub(crate) fn supports_dns_forwarding(help: &str) -> bool {
     ["--dns-host", "--dns-forward"].into_iter().all(|option| {
         help.split_whitespace().any(|word| {
             word == option
@@ -46,6 +49,22 @@ pub(super) fn supports_dns_forwarding(help: &str) -> bool {
                     .is_some_and(|s| s.starts_with('='))
         })
     })
+}
+
+pub(crate) async fn require_dns_stub(cancel: &CancellationToken) -> Result<(), InstallError> {
+    if tcp_listener_available(
+        SocketAddr::from((Ipv4Addr::new(127, 0, 0, 53), 53)),
+        Duration::from_secs(3),
+        cancel,
+    )
+    .await?
+    {
+        Ok(())
+    } else {
+        Err(InstallError(
+            "host systemd-resolved DNS stub is unavailable",
+        ))
+    }
 }
 
 /// Check the local stub listener, not an upstream name or a credentialed service.
@@ -188,7 +207,15 @@ fn invocation(command: Command) -> Result<(&'static str, Vec<&'static str>), Ins
                 "--format=json",
             ],
         ),
-        Command::Pull(channel) => ("podman", vec!["--remote=false", "pull", channel.image()]),
+        Command::Pull(channel) => (
+            "podman",
+            vec![
+                "--remote=false",
+                "pull",
+                "--tls-verify=true",
+                channel.image(),
+            ],
+        ),
         Command::Reload => ("systemctl", vec!["--user", "daemon-reload"]),
         Command::Start => (
             "systemctl",
@@ -476,6 +503,9 @@ mod tests {
             Command::Restart,
         ] {
             let (program, args) = invocation(command).unwrap();
+            if matches!(command, Command::Pull(_)) {
+                assert!(args.contains(&"--tls-verify=true"));
+            }
             assert!(matches!(program, "podman" | "systemctl" | "pasta"));
             assert!(
                 !args
@@ -531,6 +561,11 @@ mod tests {
                 .unwrap()
         );
         drop(listener);
+        // Reserve a fresh non-listening port: dropping a Tokio listener can defer
+        // descriptor cleanup until the reactor runs, and another test can reuse it.
+        let refused = tokio::net::TcpSocket::new_v4().unwrap();
+        refused.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let address = refused.local_addr().unwrap();
         assert!(
             !tcp_listener_available(address, Duration::from_secs(1), &cancel)
                 .await

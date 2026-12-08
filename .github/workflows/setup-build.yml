@@ -56,8 +56,14 @@ jobs:
           binary=setup/target/x86_64-unknown-linux-musl/release/pullboard-setup
           "$binary" --help
           "$binary" --nightly --no-color --help
+          setup/target/x86_64-unknown-linux-musl/release/pullboard-update --help
           if readelf -l "$binary" | grep -q INTERP || readelf -d "$binary" | grep -q NEEDED; then
             echo '::error::Setup must be a static Linux musl executable.'
+            exit 1
+          fi
+          updater=setup/target/x86_64-unknown-linux-musl/release/pullboard-update
+          if readelf -l "$updater" | grep -q INTERP || readelf -d "$updater" | grep -q NEEDED; then
+            echo '::error::Host updater must be a static Linux musl executable.'
             exit 1
           fi
       - name: Package exact tested artifact and record actual sizes

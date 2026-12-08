@@ -1,0 +1,11 @@
+# Stable host bootstrap protocol v1. Do not add dependencies on pullboard.service.
+[Unit]
+Description=Prepare the matching PullBoard image and managed deployment
+
+[Service]
+Type=oneshot
+ExecStart=%h/.config/pullboard/pullboard-update
+TimeoutStartSec=900
+UMask=0077
+# Rootless Podman may need the setuid newuidmap/newgidmap helpers on a cold start.
+# Keep no-new-privileges on containers, not on this ordinary-user host service.

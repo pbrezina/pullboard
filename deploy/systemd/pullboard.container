@@ -1,13 +1,16 @@
 # Rootless user Quadlet; application settings and literal credentials stay in YAML.
+# PullBoard update channel: stable
 [Unit]
 Description=PullBoard local dashboard
 PartOf=graphical-session.target
 AssertPathExists=%h/.config/pullboard/config.yaml
+Requires=pullboard-update.service
+After=pullboard-update.service
 
 [Container]
 ContainerName=pullboard
 Image=ghcr.io/pbrezina/pullboard:latest
-Pull=newer
+Pull=never
 Network=pasta:--dns-host,127.0.0.53
 DNS=169.254.1.1
 PublishPort=127.0.0.1:3333:8080

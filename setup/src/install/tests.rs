@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -182,6 +182,240 @@ fn assert_no_stages(paths: &Paths) {
                     .starts_with(".pullboard-setup-")
             }));
         }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct PreservedFile {
+    contents: Vec<u8>,
+    inode: u64,
+    mode: u32,
+    modified: std::time::SystemTime,
+    changed: (i64, i64),
+}
+impl PreservedFile {
+    fn read(path: &Path) -> Self {
+        let metadata = fs::metadata(path).unwrap();
+        Self {
+            contents: fs::read(path).unwrap(),
+            inode: metadata.ino(),
+            mode: metadata.mode(),
+            modified: metadata.modified().unwrap(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn deployment_only_upgrades_tooling_without_replacing_yaml_or_its_backup() {
+    for channel in [Channel::Stable, Channel::Nightly] {
+        for backup_exists in [false, true] {
+            let (_temp, paths) = home();
+            let port = free_port();
+            let legacy = render_template(LEGACY_CA_TEMPLATE, port, channel);
+            write_private(&paths.quadlet(), &legacy);
+            // Deliberately not valid application YAML: maintenance must never parse it.
+            write_private(
+                &paths.config(),
+                "# Keep comments and formatting\nsecret: literal-secret\nunknown: [\n",
+            );
+            fs::set_permissions(paths.config(), fs::Permissions::from_mode(0o640)).unwrap();
+            if backup_exists {
+                write_private(
+                    &paths.config_backup(),
+                    "# Original backup\nsecret: previous\n",
+                );
+                fs::set_permissions(paths.config_backup(), fs::Permissions::from_mode(0o640))
+                    .unwrap();
+            }
+            let config = PreservedFile::read(&paths.config());
+            let backup = backup_exists.then(|| PreservedFile::read(&paths.config_backup()));
+            let installer = installer(paths.clone());
+            let cancel = CancellationToken::new();
+            let state = installer.inspect(paths.clone(), &cancel).await.unwrap();
+            assert!(state.can_update_deployment());
+            let report = installer
+                .update_deployment(&state, false, &cancel, |_| {})
+                .await
+                .unwrap();
+            assert!(report.deployment_only && report.files_saved, "{report:?}");
+            assert!(report.quadlet_saved && report.manager_reloaded);
+            assert!(!report.config_saved && !report.service_job_requested);
+            assert!(report.failure.is_none() && !report.cancelled);
+            assert_eq!(PreservedFile::read(&paths.config()), config);
+            assert_eq!(
+                paths
+                    .config_backup()
+                    .exists()
+                    .then(|| PreservedFile::read(&paths.config_backup())),
+                backup
+            );
+            assert_eq!(
+                fs::read_to_string(paths.quadlet()).unwrap(),
+                render_quadlet(port, channel).unwrap()
+            );
+            assert_eq!(fs::read_to_string(paths.quadlet_backup()).unwrap(), legacy);
+            assert_eq!(fs::read_to_string(paths.ca_helper()).unwrap(), CA_HELPER);
+            let updater = paths.home().join(".config/pullboard/pullboard-update");
+            assert_eq!(
+                fs::read(&updater).unwrap(),
+                b"synthetic updater fixture, never executed"
+            );
+            assert_eq!(fs::metadata(updater).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(
+                fs::read_to_string(
+                    paths
+                        .home()
+                        .join(".config/systemd/user/pullboard-update.service")
+                )
+                .unwrap(),
+                UPDATE_SERVICE
+            );
+            assert!(
+                paths
+                    .home()
+                    .join(".config/pullboard/deployment.json")
+                    .is_file()
+            );
+            assert!(!paths.home().join(".config/pullboard/ca").exists());
+            assert_eq!(installer.probe.health_calls.load(Ordering::SeqCst), 0);
+            assert!(!installer.runner.calls().iter().any(|command| matches!(
+                command,
+                Command::Pull(_) | Command::Start | Command::Restart
+            )));
+            assert!(!format!("{report:?}").contains("literal-secret"));
+            assert_no_stages(&paths);
+        }
+    }
+}
+
+#[tokio::test]
+async fn deployment_only_requires_both_existing_config_and_managed_quadlet() {
+    for (config, quadlet) in [(false, false), (true, false), (false, true)] {
+        let (_temp, paths) = home();
+        if config {
+            write_private(&paths.config(), "# Existing config\n");
+        }
+        if quadlet {
+            write_private(&paths.quadlet(), TEMPLATE);
+        }
+        let installer = installer(paths.clone());
+        let cancel = CancellationToken::new();
+        let state = installer.inspect(paths.clone(), &cancel).await.unwrap();
+        assert!(!state.can_update_deployment());
+        let calls = installer.runner.calls();
+        let error = installer
+            .update_deployment(&state, false, &cancel, |_| panic!("must not write"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("run full setup first"));
+        assert_eq!(calls, installer.runner.calls());
+        assert!(!paths.config_backup().exists());
+        assert!(!paths.quadlet_backup().exists());
+        assert!(!paths.ca_helper().exists());
+    }
+}
+
+#[tokio::test]
+async fn deployment_only_failure_cancellation_and_external_edits_preserve_yaml() {
+    for scenario in [
+        "cancel",
+        "saving",
+        "reload",
+        "reload-cancel",
+        "external-edit",
+    ] {
+        let (_temp, paths) = home();
+        write_private(
+            &paths.config(),
+            "# Existing config\nsecret: literal-secret\n",
+        );
+        write_private(&paths.config_backup(), "# Keep backup\n");
+        write_private(
+            &paths.quadlet(),
+            &render_template(LEGACY_CA_TEMPLATE, free_port(), Channel::Stable),
+        );
+        let mut installer = installer(paths.clone());
+        let cancel = CancellationToken::new();
+        let state = installer.inspect(paths.clone(), &cancel).await.unwrap();
+        match scenario {
+            "cancel" => cancel.cancel(),
+            "reload" => installer.runner.fail = Some(Command::Reload),
+            "reload-cancel" => {
+                installer.runner.cancel_at = Some((Command::Reload, cancel.clone()));
+            }
+            "external-edit" => write_private(&paths.config(), "# External edit\n"),
+            _ => {}
+        }
+        let config = PreservedFile::read(&paths.config());
+        let backup = PreservedFile::read(&paths.config_backup());
+        let report = installer
+            .update_deployment(&state, false, &cancel, |event| {
+                if scenario == "saving" && event == Event::SavingFiles {
+                    cancel.cancel();
+                }
+            })
+            .await
+            .unwrap();
+        assert!(report.cancelled || report.failure.is_some(), "{report:?}");
+        assert!(!report.config_saved);
+        assert_eq!(PreservedFile::read(&paths.config()), config);
+        assert_eq!(PreservedFile::read(&paths.config_backup()), backup);
+        assert_eq!(
+            report.files_saved,
+            matches!(scenario, "reload" | "reload-cancel")
+        );
+        assert!(!installer.runner.calls().iter().any(|command| matches!(
+            command,
+            Command::Pull(_) | Command::Start | Command::Restart
+        )));
+        assert_no_stages(&paths);
+    }
+}
+
+#[tokio::test]
+async fn deployment_only_explicit_start_reuses_readiness_and_keeps_existing_settings() {
+    for running in [false, true] {
+        let (_temp, paths) = home();
+        // Hold the existing port to exercise the verified-running-container exception.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        write_private(&paths.config(), "# Keep mode, origins and credentials\n");
+        write_private(
+            &paths.quadlet(),
+            &render_quadlet(port, Channel::Nightly).unwrap(),
+        );
+        let config = PreservedFile::read(&paths.config());
+        let mut installer = installer(paths.clone());
+        installer.runner.present.store(true, Ordering::SeqCst);
+        installer.runner.running.store(running, Ordering::SeqCst);
+        installer.runner.own_port = Some(port);
+        if !running {
+            drop(listener);
+        }
+        let cancel = CancellationToken::new();
+        let state = installer.inspect(paths.clone(), &cancel).await.unwrap();
+        let report = installer
+            .update_deployment(&state, true, &cancel, |_| {})
+            .await
+            .unwrap();
+        assert!(report.files_saved && report.failure.is_none(), "{report:?}");
+        assert!(report.service_job_requested && report.service_running && report.http_ready);
+        assert_eq!(report.url, format!("http://127.0.0.1:{port}"));
+        assert_eq!(PreservedFile::read(&paths.config()), config);
+        assert!(!paths.config_backup().exists());
+        let calls = installer.runner.calls();
+        assert!(calls.contains(&Command::Pull(Channel::Nightly)));
+        assert!(calls.contains(&if running {
+            Command::Restart
+        } else {
+            Command::Start
+        }));
+        assert!(!calls.contains(&if running {
+            Command::Start
+        } else {
+            Command::Restart
+        }));
     }
 }
 
@@ -464,6 +698,30 @@ async fn save_only_edit_preserves_a_verified_pinned_generation_and_cached_helper
         command,
         Command::Pull(_) | Command::Start | Command::Restart
     )));
+    let config = PreservedFile::read(&paths.config());
+    let backup = PreservedFile::read(&paths.config_backup());
+    let state = installer.inspect(paths.clone(), &cancel).await.unwrap();
+    let report = installer
+        .update_deployment(&state, false, &cancel, |_| {})
+        .await
+        .unwrap();
+    assert!(report.files_saved && !report.config_saved && report.failure.is_none());
+    assert_eq!(PreservedFile::read(&paths.config()), config);
+    assert_eq!(PreservedFile::read(&paths.config_backup()), backup);
+    assert_eq!(
+        fs::read_to_string(paths.quadlet()).unwrap(),
+        unit.replace(
+            &format!("127.0.0.1:{port}:8080"),
+            &format!("127.0.0.1:{next_port}:8080")
+        )
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(paths.home().join(".config/pullboard/deployment.json")).unwrap()
+        )
+        .unwrap(),
+        current
+    );
 }
 
 #[tokio::test]

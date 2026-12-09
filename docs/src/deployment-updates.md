@@ -140,3 +140,9 @@ wanted. An installed verifier's failure never silently disables signature checks
 
 **Install only** registers the deployment without pulling images or starting
 either service.
+
+To refresh setup-managed Quadlet/bootstrap/updater files while preserving the
+application YAML and its backup, rerun setup with `--update-deployment` or select
+**Update deployment only**. Its **Update only** confirmation defaults to no
+start/restart, keeps the installed port/channel and preserves matching pinned
+generations. See the [setup instructions](setup.md#update-deployment-tooling-without-changing-configuration).

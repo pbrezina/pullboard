@@ -8,7 +8,10 @@ use pullboard_setup::{
     cli::Cli,
     discovery::{BoardTeams, Catalog, Metadata, Sprint, TeamOption, TypeMetadata},
     prompt::{Back, Cancelled, Choice, OpenMenu, Prompts},
-    wizard::{Discovery, Wizard, credential, next_source_id, project_cleanup},
+    wizard::{
+        Discovery, Wizard, authorize_deployment_update, choose_deployment_update, credential,
+        next_source_id, project_cleanup,
+    },
 };
 use std::{
     cell::{Cell, RefCell},
@@ -144,6 +147,86 @@ impl Prompts for Script {
         assert!(v.iter().all(|i| *i < c.len()));
         Ok(v)
     }
+}
+
+#[tokio::test]
+async fn deployment_action_is_explicit_and_skips_the_menu_for_new_installs_or_jira_flags() {
+    for args in [
+        vec!["setup"],
+        vec!["setup", "--update-deployment"],
+        vec!["setup", "--update-deployment", "--nightly"],
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        if cli.update_deployment {
+            let mut p = Script::default();
+            assert!(choose_deployment_update(&mut p, &cli, true).await.unwrap());
+            assert!(
+                choose_deployment_update(&mut p, &cli, false)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("run full setup first")
+            );
+            p.done();
+        } else {
+            for selection in [0, 1] {
+                let mut p = Script::new(vec![Select("Setup action:", selection)]);
+                assert_eq!(
+                    choose_deployment_update(&mut p, &cli, true).await.unwrap(),
+                    selection == 1
+                );
+                assert_eq!(p.defaults[0].1, "0");
+                p.done();
+            }
+            let mut p = Script::new(vec![Cancel("Setup action:")]);
+            assert!(
+                choose_deployment_update(&mut p, &cli, true)
+                    .await
+                    .unwrap_err()
+                    .is::<Cancelled>()
+            );
+            let mut p = Script::default();
+            assert!(!choose_deployment_update(&mut p, &cli, false).await.unwrap());
+        }
+    }
+    for argument in [
+        "--jira-cloud-url=https://example.atlassian.net",
+        "--jira-team=Team",
+    ] {
+        let cli = Cli::try_parse_from(["setup", argument]).unwrap();
+        let mut p = Script::default();
+        assert!(!choose_deployment_update(&mut p, &cli, true).await.unwrap());
+        p.done();
+    }
+}
+
+#[tokio::test]
+async fn deployment_authorization_defaults_to_no_restart_and_never_prompts_for_settings() {
+    use pullboard_setup::install::Channel;
+    for channel in [Channel::Stable, Channel::Nightly] {
+        for selection in [0, 1] {
+            let mut p = Script::new(vec![Select("Update:", selection)]);
+            assert_eq!(
+                authorize_deployment_update(&mut p, 4567, channel)
+                    .await
+                    .unwrap(),
+                selection == 1
+            );
+            assert_eq!(p.defaults[0].1, "0");
+            let transcript = p.transcript.join("\n");
+            assert!(transcript.contains("127.0.0.1:4567"));
+            assert!(transcript.contains("will not be rewritten"));
+            assert!(transcript.contains("will not be parsed or verified"));
+            p.done();
+        }
+    }
+    let mut p = Script::new(vec![Cancel("Update:")]);
+    assert!(
+        authorize_deployment_update(&mut p, 4567, Channel::Stable)
+            .await
+            .unwrap_err()
+            .is::<Cancelled>()
+    );
 }
 
 #[derive(Default)]

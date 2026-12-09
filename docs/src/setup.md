@@ -468,6 +468,44 @@ configuration. The browser is never opened automatically.
 
 ## Manage, update or recover
 
+### Update deployment tooling without changing configuration
+
+On an existing installation, select **Update deployment only** at the initial
+**Setup action** menu, or go directly to that flow:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://github.com/pbrezina/pullboard/releases/latest/download/pullboard-setup.sh | \
+  sh -s -- --update-deployment
+```
+
+The executable also accepts `./pullboard-setup --update-deployment` alongside its
+verified sibling `pullboard-update` asset. This requires an existing configuration
+and a supported managed Quadlet; it is not a fresh installation.
+
+This flow skips Jira/forge/AI discovery, credential verification and configuration
+parsing/serialization. Neither `config.yaml` nor `config.yaml.bak` is replaced,
+backed up again or chmodded: comments, formatting, secrets, advanced settings and
+the existing Jira mode remain unchanged. Existing file/path safety checks still
+apply; this does not validate that the application configuration is usable.
+
+Only the managed Quadlet (with one previous-version backup), CA bootstrap helper,
+host updater executable/service and deployment bookkeeping are updated. The
+installed host port and image channel are retained. A matching pinned image/helper
+generation is preserved; normal startup maintenance prepares newer matching assets.
+`--nightly` selects prerelease **setup assets** but does not switch the installed
+image channel in this flow. Jira command-line settings conflict with
+`--update-deployment`; without that flag, Jira settings select the full setup flow.
+
+Final confirmation defaults to **Update only**: save tooling and reload the user
+manager without pulling an image or starting/restarting either service. A running
+session is not interrupted. Choose **Update and start/restart** explicitly to pull
+the installed channel and start/restart PullBoard, then check local HTTP readiness.
+Reports distinguish preserved configuration from saved deployment files and do
+not claim to have inspected Jira mode or upstream health.
+
+### Service commands and recovery
+
 ```sh
 systemctl --user daemon-reload
 systemctl --user start pullboard.service

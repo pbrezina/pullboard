@@ -8,6 +8,7 @@ fail() {
 }
 
 nightly=false
+update_deployment=false
 need_value=false
 seen=' '
 for argument do
@@ -33,10 +34,13 @@ for argument do
     esac
     case "$argument" in
         --nightly) nightly=true ;;
+        --update-deployment) update_deployment=true ;;
         --no-color) ;;
         -h|--help)
             cat <<'HELP'
-Usage: pullboard-setup.sh [--nightly] [--no-color] [JIRA_OPTIONS]
+Usage: pullboard-setup.sh [--nightly] [--no-color] [--update-deployment | JIRA_OPTIONS]
+
+  --update-deployment               Update managed Quadlet/updater without changing YAML
 
 Jira options (accept --option=value or --option value):
   --jira-url URL                    HTTPS Jira Cloud tenant root
@@ -49,9 +53,14 @@ Jira options (accept --option=value or --option value):
                                    Each max 4096 UTF-8 bytes; never comma-split
   --jira-cloud-url URL              Legacy editable URL prefill; conflicts with --jira-url
 
-Run the full interactive PullBoard setup wizard on Linux x86-64.
+Run the interactive PullBoard setup wizard on Linux x86-64.
 Stable is the default; --nightly downloads the rolling prerelease and preselects
-the nightly image (editable in the wizard). Supplied Jira settings skip their
+the nightly image (editable in full setup). Deployment-only updates keep the
+installed port/channel, skip integration prompts, and preserve YAML and its backup.
+They require an existing installation and conflict with Jira options.
+Without the flag, existing installs offer an update-only menu choice too.
+No restart is requested unless explicitly selected at final confirmation.
+Supplied Jira settings skip their
 prompts after verification; missing settings and each user's email remain interactive.
 Existing-config updates need confirmation. Changed tenants never authorize sending
 saved tokens without separate consent. Only projects/groups are comma-separated.
@@ -66,6 +75,9 @@ HELP
     esac
 done
 [ "$need_value" = false ] || fail 'A Jira option requires a nonempty value. Use --help.'
+if [ "$update_deployment" = true ] && [ "$seen" != ' ' ]; then
+    fail 'Use --update-deployment without Jira options; configuration is preserved.'
+fi
 case "$seen" in
     *' --jira-url '*)
         case "$seen" in *' --jira-cloud-url '*) fail 'Use --jira-url or --jira-cloud-url, not both.' ;; esac ;;

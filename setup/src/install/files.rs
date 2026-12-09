@@ -202,6 +202,9 @@ impl Snapshot {
         (self.files[0].is_some() && self.files[2].is_some())
             || (self.files[1].is_some() && self.files[3].is_some())
     }
+    pub(super) fn has_config(&self) -> bool {
+        self.files[0].is_some()
+    }
     fn matches(&self, other: &Self) -> bool {
         self.dirs == other.dirs && self.files == other.files
     }
@@ -463,7 +466,7 @@ pub(super) struct SaveResult {
 pub(super) fn save(
     paths: &Paths,
     snapshot: &Snapshot,
-    yaml: &str,
+    yaml: Option<&str>,
     quadlet: &str,
     updater: &[u8],
     cancel: &CancellationToken,
@@ -482,7 +485,7 @@ pub(super) fn save(
 fn save_inner(
     paths: &Paths,
     snapshot: &Snapshot,
-    yaml: &str,
+    yaml: Option<&str>,
     quadlet: &str,
     updater: &[u8],
     cancel: &CancellationToken,
@@ -499,6 +502,11 @@ fn save_inner(
     if !snapshot.matches(&current) {
         return Err(CONFLICT);
     }
+    if yaml.is_none() && !current.has_config() {
+        return Err(InstallError(
+            "deployment-only update requires an existing configuration; run full setup first",
+        ));
+    }
     check_cancel(cancel)?;
     let config_dir = create_dir(&home, DIRS[2], &mut result.changed)?;
     let quadlet_dir = create_dir(&home, DIRS[4], &mut result.changed)?;
@@ -514,7 +522,11 @@ fn save_inner(
     {
         return Err(CONFLICT);
     }
-    let config_stage = Stage::new(&config_dir, yaml.as_bytes())?;
+    // None means preserve the file itself, not just its serialized values. Do not
+    // stage, back up, chmod or replace either YAML file in deployment-only mode.
+    let config_stage = yaml
+        .map(|yaml| Stage::new(&config_dir, yaml.as_bytes()))
+        .transpose()?;
     let quadlet_stage = Stage::new(&quadlet_dir, quadlet.as_bytes())?;
     let helper_stage = Stage::new(&config_dir, CA_HELPER.as_bytes())?;
     let updater_stage = Stage::with_mode(&config_dir, updater, 0o700)?;
@@ -530,6 +542,7 @@ fn save_inner(
     let state_stage = Stage::new(&config_dir, &state)?;
     let config_backup = snapshot.files[0]
         .as_ref()
+        .filter(|_| yaml.is_some())
         .map(|f| Stage::new(&config_dir, &f.contents))
         .transpose()?;
     let quadlet_backup = snapshot.files[1]
@@ -550,12 +563,17 @@ fn save_inner(
     }
     check_cancel(cancel)?;
     verify_dirs(paths, &prepared)?;
-    let commit = config_stage.replace(TARGETS[0].1, snapshot.files[0].as_ref());
-    result.config = config_stage.installed(TARGETS[0].1);
-    commit?;
-    updater_stage.replace(TARGETS[5].1, snapshot.files[5].as_ref())?;
-    service_stage.replace(TARGETS[6].1, snapshot.files[6].as_ref())?;
-    state_stage.replace(TARGETS[7].1, snapshot.files[7].as_ref())?;
+    if let Some(stage) = config_stage {
+        let commit = stage.replace(TARGETS[0].1, snapshot.files[0].as_ref());
+        result.config = stage.installed(TARGETS[0].1);
+        result.changed |= result.config;
+        commit?;
+    }
+    for (stage, index) in [(updater_stage, 5), (service_stage, 6), (state_stage, 7)] {
+        let commit = stage.replace(TARGETS[index].1, snapshot.files[index].as_ref());
+        result.changed |= stage.installed(TARGETS[index].1);
+        commit?;
+    }
     check_cancel(cancel)?;
     verify_dirs(paths, &prepared)?;
     // Publish the helper before a new Quadlet can refer to it. The helper is

@@ -9,12 +9,21 @@ use pullboard_core::config::{SprintPattern, project_key};
     about = "Configure and install PullBoard with rootless Podman (Linux x86-64)"
 )]
 pub struct Cli {
+    /// Update managed deployment files only; preserve existing YAML, port and channel.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "jira_cloud_url", "url", "projects", "board_ids", "groups",
+            "team_field", "team", "sprint_name_patterns"
+        ]
+    )]
+    pub update_deployment: bool,
     /// Prefill the editable Jira Cloud tenant URL; does not authorize a network request.
     #[arg(long, value_parser = jira_cloud_url, conflicts_with = "url")]
     pub jira_cloud_url: Option<String>,
     #[command(flatten)]
     pub jira: JiraArgs,
-    /// Preselect the Nightly container image; editable in Runtime.
+    /// Preselect the Nightly image in full setup; deployment-only keeps the installed channel.
     #[arg(long)]
     pub nightly: bool,
     /// Use terminal defaults without color (also honors NO_COLOR).
@@ -180,6 +189,22 @@ pub fn jira_cloud_url(value: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deployment_only_accepts_display_and_asset_flags_but_conflicts_with_all_jira_settings() {
+        let cli = Cli::try_parse_from(["setup", "--update-deployment", "--nightly", "--no-color"])
+            .unwrap();
+        assert!(cli.update_deployment && cli.nightly && cli.no_color);
+        for (flag, value) in TEAM_FLAGS
+            .into_iter()
+            .chain([("--jira-cloud-url", "https://example.atlassian.net")])
+        {
+            assert!(
+                Cli::try_parse_from(["setup", "--update-deployment", flag, value]).is_err(),
+                "{flag}"
+            );
+        }
+    }
+
     #[test]
     fn repeatable_board_and_pattern_flags_preserve_order_and_never_split_regex_commas() {
         let args = Cli::try_parse_from([

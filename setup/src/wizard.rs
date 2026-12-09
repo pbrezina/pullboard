@@ -2356,6 +2356,60 @@ pub fn project_cleanup(config: &Config, selected: &[String]) -> Vec<String> {
     lines
 }
 
+/// Select maintenance before loading YAML or constructing integration clients.
+/// Explicit Jira arguments retain the full configuration flow.
+pub async fn choose_deployment_update(
+    p: &mut impl Prompts,
+    cli: &Cli,
+    available: bool,
+) -> Result<bool> {
+    if cli.update_deployment {
+        ensure!(
+            available,
+            "deployment-only update requires an existing configuration and managed Quadlet; run full setup first"
+        );
+        return Ok(true);
+    }
+    if !available || cli.jira_cloud_url.is_some() || cli.jira.any() {
+        return Ok(false);
+    }
+    Ok(p.select(
+        "Setup action:",
+        &choices(&["Configure and install", "Update deployment only"]),
+        0,
+    )
+    .await?
+        == 1)
+}
+
+/// Final authorization for tooling-only writes; never offers configuration edits.
+pub async fn authorize_deployment_update(
+    p: &mut impl Prompts,
+    port: u16,
+    channel: Channel,
+) -> Result<bool> {
+    p.heading("Ready to update deployment");
+    p.say(&format!(
+        "Keep http://127.0.0.1:{port} (loopback only) and the {} image channel.",
+        if channel == Channel::Nightly {
+            "Nightly"
+        } else {
+            "Stable"
+        }
+    ));
+    p.say("Update the managed Quadlet, CA startup helper, host updater, update service and deployment bookkeeping. Preserve any matching pinned image/helper generation. Keep one previous Quadlet backup.");
+    p.say("Configuration and config.yaml.bak will not be rewritten or have their permissions changed. Jira mode, credentials and integration settings will not be parsed or verified.");
+    p.say("The host updater runs publisher code as your user. When cosign is available, signature verification must succeed; otherwise updates trust the fixed publisher registry over HTTPS with exact digest matching.");
+    p.say("Choose an action to authorize these local writes and user-manager reload. Update only does not pull an image or start/restart a service. Ctrl-C cancels without changes.");
+    Ok(p.select(
+        "Update:",
+        &choices(&["Update only", "Update and start/restart"]),
+        0,
+    )
+    .await?
+        == 1)
+}
+
 pub async fn run(cli: Cli) -> Result<()> {
     ensure!(
         cfg!(all(target_os = "linux", target_arch = "x86_64")),
@@ -2375,17 +2429,28 @@ pub async fn run(cli: Cli) -> Result<()> {
     let signals = crate::prompt::cancellation_signals(cancel.clone())?;
     let no_color = cli.no_color || std::env::var_os("NO_COLOR").is_some();
     let mut p = TerminalPrompts::new(no_color, cancel.clone());
-    let mut wizard = Wizard::new(cli);
     let result = async {
         p.heading("PullBoard setup"); p.say("One question at a time. Enter accepts defaults; Ctrl-C cancels. No local files change before the final install action.");
         p.heading("Prerequisites");
         let home = std::env::var_os("HOME").context("HOME is unavailable")?;
         let installer = Installer::new()?;
         let state = installer.inspect(Paths::for_home(home.into())?,&cancel).await?;
-        wizard.load(&state)?;
         p.say("Rootless Podman, Quadlet and user manager available.");
-        if state.existing_config.is_some() { p.say("Existing settings loaded. Enter keeps defaults and saved tokens; YAML-only settings are preserved."); }
+        let deployment_only = choose_deployment_update(&mut p, &cli, state.can_update_deployment()).await?;
         for warning in &state.warnings { p.say(&format!("Warning: {warning}")); }
+        if deployment_only {
+            let port = state.existing_port.context("managed Quadlet port is unavailable")?;
+            let channel = state.existing_channel.context("managed Quadlet channel is unavailable")?;
+            let start = authorize_deployment_update(&mut p, port, channel).await?;
+            // Do not race/drop the protected writer on cancellation.
+            let report = installer.update_deployment(&state, start, &cancel, |event| eprintln!("{}", progress(event))).await?;
+            print_report(&mut p, &report, None);
+            ensure!(report.failure.is_none(), "deployment update incomplete; see the report above");
+            return Ok(());
+        }
+        let mut wizard = Wizard::new(cli);
+        wizard.load(&state)?;
+        if state.existing_config.is_some() { p.say("Existing settings loaded. Enter keeps defaults and saved tokens; YAML-only settings are preserved."); }
         let d = LiveDiscovery::new(wizard.config.upstream.clone());
         wizard.configure(&mut p,&d,&cancel).await?;
         loop {
@@ -2400,7 +2465,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         // Its partial report accounts for protected writes and submitted service jobs.
         let yaml = wizard.config.to_yaml()?;
         let report = installer.install(&state,&yaml,wizard.host_port,wizard.channel,start,&cancel, |event| eprintln!("{}",progress(event))).await;
-        print_report(&mut p,&report,wizard.config.read_only_test_mode);
+        print_report(&mut p,&report,Some(wizard.config.read_only_test_mode));
         ensure!(report.failure.is_none(),"installation incomplete; see the report above");
         Ok(())
     }.await;
@@ -2432,11 +2497,11 @@ fn progress(event: install::Event) -> &'static str {
         Sources(_) => "Source status received.",
     }
 }
-fn print_report(p: &mut impl Prompts, r: &install::InstallReport, test: bool) {
-    let mode = if test {
-        "Test (simulated)"
-    } else {
-        "Live (explicit submissions only)"
+fn print_report(p: &mut impl Prompts, r: &install::InstallReport, test: Option<bool>) {
+    let mode = match test {
+        Some(true) => "Test (simulated)",
+        Some(false) => "Live (explicit submissions only)",
+        None => "not inspected (configuration unchanged)",
     };
     if r.failure.is_none()
         && !r.cancelled
@@ -2447,11 +2512,23 @@ fn print_report(p: &mut impl Prompts, r: &install::InstallReport, test: bool) {
         if r.service_job_requested {
             p.heading("PullBoard started.");
             p.emphasize(&r.url);
-            p.say(&format!("{mode} · Initial data loads in the background."));
+            if r.deployment_only {
+                p.say("Configuration unchanged. Initial data loads in the background.");
+            } else {
+                p.say(&format!("{mode} · Initial data loads in the background."));
+            }
         } else {
-            p.heading("PullBoard installed.");
+            p.heading(if r.deployment_only {
+                "PullBoard deployment updated."
+            } else {
+                "PullBoard installed."
+            });
             p.say("Files saved; no service start/restart requested.");
-            p.say(&format!("Configured Jira mode: {mode}"));
+            if r.deployment_only {
+                p.say("Configuration and its backup left unchanged.");
+            } else {
+                p.say(&format!("Configured Jira mode: {mode}"));
+            }
         }
         for warning in &r.warnings {
             p.say(&format!("Warning: {warning}"));
@@ -2459,6 +2536,9 @@ fn print_report(p: &mut impl Prompts, r: &install::InstallReport, test: bool) {
         return;
     }
     p.heading("Installation report");
+    if r.deployment_only {
+        p.say("Configuration and its backup left unchanged.");
+    }
     p.say(&format!(
         "Configuration saved: {} · Quadlet saved: {} · user manager reloaded: {}",
         r.config_saved, r.quadlet_saved, r.manager_reloaded

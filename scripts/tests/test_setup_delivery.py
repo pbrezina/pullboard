@@ -171,6 +171,28 @@ sys.exit(int(os.environ['MOCK_EXIT']))
                          ['--nightly', '--jira-cloud-url=https://example.atlassian.net'])
         self.assert_cleaned()
 
+    def test_deployment_only_flag_is_forwarded_with_stable_or_nightly_assets(self):
+        for extra in [[], ['--nightly']]:
+            with self.subTest(extra=extra):
+                arguments = ['--update-deployment', '--no-color', *extra]
+                result = self.launch(*arguments, shell='bash', piped=True)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(json.loads(self.result.read_text())['args'], arguments)
+                self.assert_cleaned()
+
+    def test_deployment_only_conflicts_with_all_jira_flags_before_downloading(self):
+        for flag in ['--jira-cloud-url', '--jira-url', '--jira-projects', '--jira-board-id',
+                     '--jira-groups', '--jira-team-field', '--jira-team', '--jira-sprint-name-pattern']:
+            for arguments in [('--update-deployment', flag, 'synthetic'),
+                              (flag + '=synthetic', '--update-deployment')]:
+                with self.subTest(arguments=arguments):
+                    result = self.launch(*arguments, terminal=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('without Jira options', result.stderr)
+                    self.assertNotIn('synthetic', result.stderr)
+        self.assertFalse(self.requests.exists())
+        self.assertFalse(self.result.exists())
+
     def test_all_team_jira_flags_forward_exact_argv_in_both_forms(self):
         flags = [
             ('--jira-url', 'https://example.atlassian.net'),

@@ -20,6 +20,7 @@ fn help_and_version_do_not_inspect_or_install() {
         "--jira-sprint-name-pattern",
         "--nightly",
         "--no-color",
+        "--update-deployment",
     ] {
         assert!(help.contains(flag));
     }
@@ -35,6 +36,19 @@ fn rejects_noninteractive_execution_before_reading_configuration() {
         .env("NO_COLOR", "1")
         .arg("--jira-cloud-url=https://example.atlassian.net")
         .arg("--nightly")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal"));
+    assert_eq!(home.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn deployment_only_still_requires_interactive_authorization() {
+    let home = tempfile::tempdir().unwrap();
+    let output = binary()
+        .env("HOME", home.path())
+        .arg("--update-deployment")
         .output()
         .unwrap();
     assert!(!output.status.success());

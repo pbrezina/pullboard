@@ -179,6 +179,15 @@ pub struct State {
     snapshot: files::Snapshot,
 }
 
+impl State {
+    /// Deployment-only maintenance needs both an existing YAML and a managed Quadlet.
+    pub fn can_update_deployment(&self) -> bool {
+        self.snapshot.has_config()
+            && self.existing_port.is_some()
+            && self.existing_channel.is_some()
+    }
+}
+
 /// Progress records are actual operations, never estimated percentages or raw command output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
@@ -217,6 +226,7 @@ pub struct SourceSummary {
 pub struct InstallReport {
     pub paths: Paths,
     pub url: String,
+    pub deployment_only: bool,
     pub config_saved: bool,
     pub quadlet_saved: bool,
     pub files_saved: bool,
@@ -382,10 +392,10 @@ impl<R: CommandRunner, P: ReadinessProbe> Installer<R, P> {
             warnings.push("no active graphical-session target; installation is allowed but graphical-login autostart is unverified");
         }
         if snapshot.config_is_readable_by_others() {
-            warnings.push("existing configuration is readable by other users; replacement and backup will be private (0600)");
+            warnings.push("existing configuration is readable by other users; full setup makes its replacement and backup private (0600), deployment-only update leaves its permissions unchanged");
         }
         if snapshot.will_replace_backups() {
-            warnings.push("existing previous-version .bak files will be replaced after final confirmation; only one prior version is retained");
+            warnings.push("existing previous-version .bak files for replaced files will be replaced after final confirmation; deployment-only update preserves the YAML backup; only one prior version is retained");
         }
         check_cancel(cancel)?;
         Ok(State {
@@ -442,11 +452,59 @@ impl<R: CommandRunner, P: ReadinessProbe> Installer<R, P> {
         channel: Channel,
         start: bool,
         cancel: &CancellationToken,
+        events: impl FnMut(Event),
+    ) -> InstallReport {
+        self.install_files(
+            state,
+            Some(config_yaml),
+            port,
+            channel,
+            start,
+            cancel,
+            events,
+        )
+        .await
+    }
+
+    /// Update managed deployment tooling without serializing or replacing YAML or
+    /// its backup. Preserve the installed port/channel and any pinned generation.
+    /// An application start/restart requires the caller's explicit authorization.
+    pub async fn update_deployment(
+        &self,
+        state: &State,
+        start: bool,
+        cancel: &CancellationToken,
+        events: impl FnMut(Event),
+    ) -> Result<InstallReport, InstallError> {
+        let (Some(port), Some(channel), true) = (
+            state.existing_port,
+            state.existing_channel,
+            state.snapshot.has_config(),
+        ) else {
+            return Err(InstallError(
+                "deployment-only update requires an existing configuration and managed Quadlet; run full setup first",
+            ));
+        };
+        Ok(self
+            .install_files(state, None, port, channel, start, cancel, events)
+            .await)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn install_files(
+        &self,
+        state: &State,
+        config_yaml: Option<&str>,
+        port: u16,
+        channel: Channel,
+        start: bool,
+        cancel: &CancellationToken,
         mut events: impl FnMut(Event),
     ) -> InstallReport {
         let mut report = InstallReport {
             paths: state.paths.clone(),
             url: format!("http://127.0.0.1:{port}"),
+            deployment_only: config_yaml.is_none(),
             config_saved: false,
             quadlet_saved: false,
             files_saved: false,
@@ -493,7 +551,7 @@ impl<R: CommandRunner, P: ReadinessProbe> Installer<R, P> {
     async fn perform(
         &self,
         state: &State,
-        yaml: &str,
+        yaml: Option<&str>,
         port: u16,
         channel: Channel,
         start: bool,
@@ -502,7 +560,7 @@ impl<R: CommandRunner, P: ReadinessProbe> Installer<R, P> {
         report: &mut InstallReport,
     ) -> Result<(), InstallError> {
         check_cancel(cancel)?;
-        if yaml.is_empty() || yaml.len() > MAX_FILE {
+        if yaml.is_some_and(|yaml| yaml.is_empty() || yaml.len() > MAX_FILE) {
             return Err(InstallError(
                 "serialized configuration is empty or exceeds the 1 MiB installation limit",
             ));
@@ -519,10 +577,17 @@ impl<R: CommandRunner, P: ReadinessProbe> Installer<R, P> {
         events(Event::SavingFiles);
         let snapshot = state.snapshot.clone();
         let paths = state.paths.clone();
-        let yaml = yaml.to_owned();
+        let yaml = yaml.map(str::to_owned);
         let file_cancel = cancel.clone();
         let saved = tokio::task::spawn_blocking(move || {
-            files::save(&paths, &snapshot, &yaml, &quadlet, &updater, &file_cancel)
+            files::save(
+                &paths,
+                &snapshot,
+                yaml.as_deref(),
+                &quadlet,
+                &updater,
+                &file_cancel,
+            )
         })
         .await
         .map_err(|_| {
@@ -530,18 +595,23 @@ impl<R: CommandRunner, P: ReadinessProbe> Installer<R, P> {
         })?;
         report.config_saved = saved.config;
         report.quadlet_saved = saved.quadlet;
-        report.files_saved = saved.config && saved.quadlet;
+        report.files_saved = saved.quadlet && (saved.config || report.deployment_only);
         if saved.changed && saved.result.is_err() {
             report
                 .warnings
-                .push("installation directories or previous-version backups may have been updated");
+                .push("installation directories, deployment tooling or previous-version backups may have been updated");
         }
         saved.result?;
         events(Event::FilesSaved);
         check_cancel(cancel)?;
         if start {
             events(Event::PullingImage);
-            self.required(Command::Pull(channel), cancel, "image pull failed; configuration is saved; check Podman connectivity and retry manually").await?;
+            self.required(
+                Command::Pull(channel),
+                cancel,
+                "image pull failed; files are saved; check Podman connectivity and retry manually",
+            )
+            .await?;
             events(Event::ImagePulled);
         }
         events(Event::ReloadingManager);

@@ -86,6 +86,12 @@ pub(crate) fn pinned(image: &str) -> bool {
         .is_some_and(hex_digest)
 }
 
+fn normalize_image_id(image: &str) -> Option<String> {
+    // Podman inspect uses a bare hash; also accept the algorithm-prefixed form.
+    let digest = image.strip_prefix("sha256:").unwrap_or(image);
+    hex_digest(digest).then(|| format!("sha256:{digest}"))
+}
+
 pub(crate) fn valid_tool(bytes: &[u8]) -> bool {
     fn word(bytes: &[u8], offset: usize, size: usize) -> Option<u64> {
         let mut value = [0u8; 8];
@@ -583,7 +589,12 @@ async fn candidate(
     )
     .await?;
     let inspected: Value = serde_json::from_slice(&inspected).map_err(|_| BLOCKED)?;
-    let image = inspected[0]["Id"].as_str().ok_or(BLOCKED)?.to_owned();
+    let image = inspected[0]["Id"]
+        .as_str()
+        .and_then(normalize_image_id)
+        .ok_or(InstallError(
+            "candidate image ID is not a full SHA-256 digest",
+        ))?;
     let created = inspected[0]["Created"].as_str().ok_or(BLOCKED)?;
     let created_time = chrono::DateTime::parse_from_rfc3339(created).map_err(|_| BLOCKED)?;
     let previous: Value = serde_json::from_slice(&old_state).map_err(|_| CHANGED)?;
@@ -596,9 +607,6 @@ async fn candidate(
                 "automatic image downgrade or ambiguous creation revision rejected",
             ));
         }
-    }
-    if !image.strip_prefix("sha256:").is_some_and(hex_digest) {
-        return Err(BLOCKED);
     }
     let references = inspected[0]["RepoDigests"].as_array().ok_or(BLOCKED)?;
     let reference = references
@@ -924,6 +932,7 @@ mod tests {
         offline: bool,
         generator_ok: bool,
         stub_ok: bool,
+        image_id: String,
         created: &'static str,
         reload_failures: AtomicUsize,
     }
@@ -940,6 +949,7 @@ mod tests {
                 offline: false,
                 generator_ok: true,
                 stub_ok: true,
+                image_id: "a".repeat(64),
                 created: "2026-12-08T00:00:00Z",
                 reload_failures: AtomicUsize::new(0),
             }
@@ -980,7 +990,7 @@ mod tests {
                 }
                 "podman" if a.get(1).is_some_and(|s| s == "image") => {
                     if a[2] == "inspect" {
-                        bytes = json!([{"Id":format!("sha256:{}", "a".repeat(64)), "Created":self.created,
+                        bytes = json!([{"Id":self.image_id, "Created":self.created,
                             "RepoDigests":[format!("{REPOSITORY}@sha256:{}", "b".repeat(64))]}])
                         .to_string()
                         .into_bytes();
@@ -1098,6 +1108,30 @@ mod tests {
         .unwrap();
         let runner = Fake::new(root.path());
         (root, paths, runner, unit)
+    }
+
+    #[test]
+    fn image_ids_require_a_full_lowercase_sha256_digest_with_only_an_optional_prefix() {
+        let digest = "a".repeat(64);
+        let canonical = format!("sha256:{digest}");
+        assert_eq!(normalize_image_id(&digest), Some(canonical.clone()));
+        assert_eq!(normalize_image_id(&canonical), Some(canonical.clone()));
+        for invalid in [
+            String::new(),
+            "a".repeat(12),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+            format!(" {digest}"),
+            format!("{digest}\n"),
+            "sha256:".to_owned(),
+            format!("sha256:sha256:{digest}"),
+            format!("sha512:{digest}"),
+            format!("{REPOSITORY}@{canonical}"),
+        ] {
+            assert!(normalize_image_id(&invalid).is_none(), "{invalid:?}");
+        }
     }
 
     #[test]
@@ -1293,6 +1327,74 @@ mod tests {
                 .to_string()
                 .contains("signature verification failed")
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_image_id_cannot_bootstrap_a_deployment_or_extract_assets() {
+        let (root, paths, mut runner, _) = fixture();
+        let initial = crate::install::render_quadlet(4567, Channel::Nightly).unwrap();
+        std::fs::write(paths.quadlet(), &initial).unwrap();
+        let state_path = root.path().join(".config/pullboard/deployment.json");
+        let initial_state = initial_state(&initial, &executable(0));
+        std::fs::write(&state_path, &initial_state).unwrap();
+        runner.image_id = "a".repeat(12);
+
+        let error = update_with(paths.clone(), &runner, &CancellationToken::new())
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "candidate image ID is not a full SHA-256 digest"
+        );
+        assert_eq!(std::fs::read_to_string(paths.quadlet()).unwrap(), initial);
+        assert_eq!(std::fs::read(state_path).unwrap(), initial_state);
+        assert!(
+            !runner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(p, a)| p == TEST_COSIGN || (p == "podman" && a[1] == "run"))
+        );
+    }
+
+    #[tokio::test]
+    async fn first_install_normalizes_bare_and_prefixed_image_ids_across_refreshes() {
+        for prefix in ["", "sha256:"] {
+            let (root, paths, mut runner, _) = fixture();
+            let initial = crate::install::render_quadlet(4567, Channel::Nightly).unwrap();
+            std::fs::write(paths.quadlet(), &initial).unwrap();
+            let state_path = root.path().join(".config/pullboard/deployment.json");
+            std::fs::write(&state_path, initial_state(&initial, &executable(0))).unwrap();
+            runner.image_id = format!("{prefix}{}", "a".repeat(64));
+
+            let result = update_with(paths.clone(), &runner, &CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(result.contains("prepared"));
+            let state: Value =
+                serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            assert_eq!(state["image_id"], format!("sha256:{}", "a".repeat(64)));
+            assert!(
+                std::fs::read_to_string(paths.quadlet())
+                    .unwrap()
+                    .contains(&format!("Image={REPOSITORY}@sha256:{}", "b".repeat(64)))
+            );
+
+            // A change in inspect formatting is not a new image at the same timestamp.
+            runner.image_id = format!(
+                "{}{}",
+                if prefix.is_empty() { "sha256:" } else { "" },
+                "a".repeat(64)
+            );
+            assert!(
+                update_with(paths, &runner, &CancellationToken::new())
+                    .await
+                    .unwrap()
+                    .contains("prepared")
+            );
+        }
     }
 
     #[tokio::test]

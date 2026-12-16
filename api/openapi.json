@@ -88,6 +88,7 @@
         }
       },
       "PullRequest": {
+        "description": "linked_issue_keys contains sorted unique keys from complete case-sensitive Resolves: PROJECT-123 lines in the PR description, plus confirmed Jira weblinks. Allow leading/trailing spaces or tabs and one or more spaces/tabs after the colon, with one uppercase Jira key and positive issue number per line. Ignore PR titles, individual commit messages, bare keys, other prefixes, unrelated description text and partial version tokens such as GPT-6.1. Explicitly created Jira weblinks remain valid without a Resolves: line.",
         "type": "object", "additionalProperties": false,
         "required": ["id", "source_id", "forge", "number", "owner", "repository", "title", "url", "description", "state", "author", "assignees", "reviewers", "labels", "created_at", "updated_at", "last_commit_at", "linked_issue_keys", "is_mine", "attention"],
         "properties": {

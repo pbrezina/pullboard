@@ -92,6 +92,8 @@ async fn github_fixture(reviewed: bool) -> MockServer {
     get_json(&server,"/search/issues",json!({"total_count":1,"incomplete_results":false,"items":[{"number":42,"repository_url":"https://api.github.com/repos/acme/widget"}]})).await;
     get_json(&server, "/repos/acme/widget/issues/42/timeline", json!([])).await;
     let mut pull = graph_pull("acme", "widget", 42);
+    pull["title"] = json!("Resolves: TITLE-9");
+    pull["body"] = json!("DEV-9\nAssisted-by: OpenCode (GPT-6.1 Sol)\nResolves: DEV-1");
     let mut comments = vec![graph_comment("Flat feedback", 1, graph_actor(2, "alpha"))];
     if reviewed {
         pull["reviews"] = connection(vec![
@@ -285,7 +287,7 @@ async fn every_forge_counts_only_fully_hydrated_unique_items_not_partly_fetched_
 async fn gitlab_uses_account_scopes_private_project_and_paginated_discussions() {
     let server = MockServer::start().await;
     get_json(&server, "/api/v4/user", gitlab_user(1, "me")).await;
-    get_json(&server,"/api/v4/merge_requests",json!([{"iid":7,"project_id":10,"title":"A private change","description":"DEV-1","web_url":"https://gitlab.example/group/private/-/merge_requests/7","author":gitlab_user(1,"me"),"assignees":[gitlab_user(1,"me")],"reviewers":[gitlab_user(1,"me"),gitlab_user(2,"alice")],"labels":["private"],"draft":true,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-04T00:00:00Z","state":"opened"}])).await;
+    get_json(&server,"/api/v4/merge_requests",json!([{"iid":7,"project_id":10,"title":"Resolves: TITLE-9","description":"DEV-9\nAssisted-by: OpenCode (GPT-6.1 Sol)\nResolves: DEV-1","web_url":"https://gitlab.example/group/private/-/merge_requests/7","author":gitlab_user(1,"me"),"assignees":[gitlab_user(1,"me")],"reviewers":[gitlab_user(1,"me"),gitlab_user(2,"alice")],"labels":["private"],"draft":true,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-04T00:00:00Z","state":"opened"}])).await;
     get_json(&server, "/api/v4/todos", json!([])).await;
     get_json(
         &server,
@@ -323,6 +325,7 @@ async fn gitlab_uses_account_scopes_private_project_and_paginated_discussions() 
     assert_eq!(p.owner, "group");
     assert_eq!(p.repository, "private");
     assert_eq!(p.state, "draft");
+    assert_eq!(p.linked_issue_keys, ["DEV-1"]);
     assert!(p.assignees.is_empty());
     assert_eq!(p.reviewers[0].username, "alice");
     let threads = &p.attention.as_ref().unwrap().threads;
@@ -349,7 +352,7 @@ async fn codeberg_and_forgejo_discover_account_involvement_across_repositories_r
         )
         .await;
         // Actual Forgejo responses use null for absent lists and team-only users.
-        let p = json!({"number":3,"title":"A change","body":"DEV-1","html_url":"https://forgejo.example/acme/private/pulls/3","user":forgejo_user(1,"me"),"assignees":null,"requested_reviewers":null,"labels":null,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"});
+        let p = json!({"number":3,"title":"Resolves: TITLE-9","body":"DEV-9\nAssisted-by: OpenCode (GPT-6.1 Sol)\nResolves: DEV-1","html_url":"https://forgejo.example/acme/private/pulls/3","user":forgejo_user(1,"me"),"assignees":null,"requested_reviewers":null,"labels":null,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-03T00:00:00Z"});
         get_json(&server, "/api/v1/repos/acme/private/pulls/3", p).await;
         get_json(
             &server,
@@ -386,6 +389,7 @@ async fn codeberg_and_forgejo_discover_account_involvement_across_repositories_r
         assert_eq!(progress.snapshot().unwrap().completed_items, 1);
         assert_eq!(progress.snapshot().unwrap().total_items, Some(1));
         assert_eq!(data.pull_requests.len(), 1);
+        assert_eq!(data.pull_requests[0].linked_issue_keys, ["DEV-1"]);
         assert!(data.pull_requests[0].assignees.is_empty());
         let threads = &data.pull_requests[0].attention.as_ref().unwrap().threads;
         assert_eq!(threads.len(), 1);

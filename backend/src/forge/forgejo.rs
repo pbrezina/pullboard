@@ -399,7 +399,7 @@ impl Forgejo {
                 .into_iter()
                 .filter_map(|c| c.commit.committer.and_then(|c| c.date))
                 .max(),
-            linked_issue_keys: references(&format!("{}\n{description}", p.title)),
+            linked_issue_keys: references(&description),
             is_mine: mine,
             attention,
         })

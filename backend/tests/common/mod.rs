@@ -35,7 +35,7 @@ pub fn pr() -> PullRequest {
         repository: "widget".into(),
         title: "Improve caching DEV-1".into(),
         url: "https://forge.example/acme/widget/pull/42".into(),
-        description: "A real upstream description".into(),
+        description: "A real upstream description\n\nResolves: DEV-1".into(),
         state: "ready".into(),
         author: person("me"),
         assignees: vec![],

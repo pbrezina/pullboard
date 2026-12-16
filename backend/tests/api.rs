@@ -653,6 +653,9 @@ async fn admitted_live_link_publishes_without_sync_even_after_switching_to_test(
     verify_sources(&app.cache, &app.config).await;
     let mut unlinked = issue();
     unlinked.key = "DEV-2".into();
+    let mut pull = pr();
+    pull.title = "Resolves: TITLE-9".into();
+    pull.description = "Unrelated DEV-1\nAssisted-by: OpenCode (GPT-6.1 Sol)".into();
     app.cache
         .publish(vec![
             SourceUpdate {
@@ -665,7 +668,7 @@ async fn admitted_live_link_publishes_without_sync_even_after_switching_to_test(
             SourceUpdate {
                 source_id: "test-forge".into(),
                 result: Ok(SourceData {
-                    pull_requests: vec![pr()],
+                    pull_requests: vec![pull],
                     ..Default::default()
                 }),
             },
@@ -726,7 +729,7 @@ async fn admitted_live_link_publishes_without_sync_even_after_switching_to_test(
     assert_eq!(board["issues"][0]["linked_pr_ids"], json!([pr().id]));
     assert_eq!(
         board["pull_requests"][0]["linked_issue_keys"],
-        json!(["DEV-1", "DEV-2"])
+        json!(["DEV-2"])
     );
     let mut sync_after = serde_json::to_value(app.sync.status().await.unwrap()).unwrap();
     assert_eq!(sync_after["board_revision"], board["revision"]);

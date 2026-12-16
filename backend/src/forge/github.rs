@@ -853,7 +853,7 @@ impl Github {
             created_at: p.created_at,
             updated_at: p.updated_at,
             last_commit_at,
-            linked_issue_keys: references(&format!("{}\n{description}", p.title)),
+            linked_issue_keys: references(&description),
             is_mine: mine,
             attention: attention::compute(threads, true),
         })

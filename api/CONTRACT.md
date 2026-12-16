@@ -472,7 +472,15 @@ multiple reasons. Jira Overview includes only configured-project issues with
 or unassigned, in any accessible project (not just configured projects). Mention
 search matches are candidates, not proof of unanswered attention: handled or false
 positive matches have `attention: null`. `linked_issue_keys` and `linked_pr_ids`
-represent discovered references and Jira weblinks. Links and all displayed URLs must be HTTP(S), rendered
+represent explicit references in PR descriptions and confirmed Jira weblinks.
+Infer a reference only from a complete, case-sensitive `Resolves: PROJECT-123`
+description line, with one uppercase Jira key and a positive issue number. Allow
+leading/trailing spaces or tabs and one or more spaces/tabs after the colon.
+Multiple such lines are supported; deduplicate and sort their keys. Ignore PR titles,
+individual commit messages, bare keys, other prefixes and all other description text.
+Never extract a partial key from a version such as `GPT-6.1`. Confirmed Jira weblinks,
+including links explicitly created through PullBoard, remain independent of this rule.
+Links and all displayed URLs must be HTTP(S), rendered
 as text links, never unsanitized HTML. Descriptions are normalized plain text with
 newlines (Jira writes encode this into Atlassian Document Format).
 

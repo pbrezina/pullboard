@@ -408,7 +408,7 @@ impl Gitlab {
             created_at: mr.created_at,
             updated_at: mr.updated_at,
             last_commit_at: commits.into_iter().filter_map(|c| c.committed_date).max(),
-            linked_issue_keys: references(&format!("{}\n{description}", mr.title)),
+            linked_issue_keys: references(&description),
             is_mine: mine,
             attention: attention::compute(threads, true),
         })

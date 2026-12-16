@@ -476,7 +476,7 @@ async fn mixed_repositories_share_one_actual_batch_and_keep_complete_public_payl
                 "owner":owner,"repository":repo,"title":"Cache DEV-1","url":format!("https://github.com/{owner}/{repo}/pull/{number}"),
                 "description":"Details","state":"ready","author":person(1,"me"),"assignees":[person(2,"alpha"),person(3,"zeta")],
                 "reviewers":[person(2,"alpha"),person(3,"zeta")],"labels":["cache"],"created_at":"2026-01-01T00:00:00Z",
-                "updated_at":"2026-01-10T00:00:00Z","last_commit_at":"2026-01-10T00:00:00Z","linked_issue_keys":["DEV-1"],"is_mine":true,"attention":null
+                "updated_at":"2026-01-10T00:00:00Z","last_commit_at":"2026-01-10T00:00:00Z","linked_issue_keys":[],"is_mine":true,"attention":null
             })
         );
     }

@@ -63,14 +63,75 @@ pub fn people(mut people: Vec<Person>, me: &str) -> Vec<Person> {
     });
     people
 }
-pub fn references(text: &str) -> Vec<String> {
+/// Infer Jira references only from explicit, complete description trailers.
+pub fn references(description: &str) -> Vec<String> {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
-        regex::Regex::new(r"\b[A-Z][A-Z0-9_]+-[1-9][0-9]*\b").expect("constant regex")
+        regex::Regex::new(r"^Resolves:[ \t]+([A-Z][A-Z0-9_]+-[1-9][0-9]*)$")
+            .expect("constant regex")
     });
-    re.find_iter(text)
-        .map(|m| m.as_str().to_owned())
+    description
+        .lines()
+        .filter_map(|line| re.captures(line.trim_matches([' ', '\t'])))
+        .map(|captures| captures[1].to_owned())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::references;
+
+    #[test]
+    fn references_require_complete_resolves_description_lines() {
+        assert_eq!(
+            references(
+                "Bare IDM-9257 and OTHER-2 references do not count.\n\
+                 Assisted-by: OpenCode (GPT-6.1 Sol)\n\
+                 Resolves: IDM-9257\n\
+                 Resolves: OTHER-2\n\
+                 Resolves: IDM-9257"
+            ),
+            ["IDM-9257", "OTHER-2"]
+        );
+    }
+
+    #[test]
+    fn references_allow_horizontal_whitespace_and_crlf() {
+        assert_eq!(
+            references(" \tResolves:\t DEV_2-17 \t\r\n\r\nResolves: DEV-1\r\n"),
+            ["DEV-1", "DEV_2-17"]
+        );
+    }
+
+    #[test]
+    fn references_ignore_other_text_and_malformed_trailers() {
+        for description in [
+            "",
+            "IDM-9257",
+            "Assisted-by: OpenCode (GPT-6.1 Sol)",
+            "Closes: IDM-9257",
+            "Fixes: IDM-9257",
+            "resolves: IDM-9257",
+            "RESOLVES: IDM-9257",
+            "Text Resolves: IDM-9257",
+            "> Resolves: IDM-9257",
+            "- Resolves: IDM-9257",
+            "Resolves:IDM-9257",
+            "Resolves:\nIDM-9257",
+            "Resolves: idm-9257",
+            "Resolves: IDM-0",
+            "Resolves: IDM-01",
+            "Resolves: IDM-9257.",
+            "Resolves: IDM-9257 OTHER-2",
+            "Resolves: IDM-9257, OTHER-2",
+            "Resolves: IDM-9257 and explanation",
+            "Resolves: GPT-6.1",
+            "Resolves: IDM-9257-suffix",
+            "Resolves: https://jira.example/browse/IDM-9257",
+        ] {
+            assert!(references(description).is_empty(), "{description:?}");
+        }
+    }
 }

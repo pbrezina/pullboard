@@ -914,6 +914,86 @@ async fn legacy_broad_jira_discovery_scope_is_not_restored_even_for_the_same_pri
 }
 
 #[tokio::test]
+async fn publications_reconcile_only_resolves_description_lines_and_confirmed_weblinks() {
+    for jira_first in [false, true] {
+        let mut c = config();
+        c.jira = Some(jira("https://jira.example"));
+        c.forges = vec![forge("github", "https://forge.example")];
+        let cache = Cache::open(&c.server.database, &c).await.unwrap();
+        verify_sources(&cache, &c).await;
+        let mut pull = pr();
+        pull.title = "Resolves: TITLE-9".into();
+        pull.description =
+            "Bare OTHER-2\nAssisted-by: OpenCode (GPT-6.1 Sol)\nResolves: DEV-1".into();
+        pull.linked_issue_keys = vec!["GPT-6".into(), "OTHER-2".into(), "TITLE-9".into()];
+        let mut linked_issue = issue();
+        linked_issue.id = "101".into();
+        linked_issue.key = "LINK-7".into();
+        linked_issue.url = "https://jira.example/browse/LINK-7".into();
+        let jira_update = SourceUpdate {
+            source_id: "jira".into(),
+            result: Ok(SourceData {
+                issues: vec![issue(), linked_issue],
+                issue_weblinks: vec![("LINK-7".into(), pull.url.clone())],
+                ..Default::default()
+            }),
+        };
+        let forge_update = SourceUpdate {
+            source_id: "test-forge".into(),
+            result: Ok(SourceData {
+                pull_requests: vec![pull.clone()],
+                ..Default::default()
+            }),
+        };
+        let updates = if jira_first {
+            [jira_update, forge_update]
+        } else {
+            [forge_update, jira_update]
+        };
+        for update in updates {
+            cache.publish(vec![update]).await.unwrap();
+        }
+        let board = cache.read().await.unwrap().board;
+        assert_eq!(
+            board.pull_requests[0].linked_issue_keys,
+            ["DEV-1", "LINK-7"]
+        );
+        assert!(
+            board
+                .issues
+                .iter()
+                .all(|i| i.linked_pr_ids == [pull.id.clone()])
+        );
+
+        // Removing an inferred reference must not remove the confirmed Jira link
+        // or restore stale adapter/cache keys during a later publication.
+        pull.description = "DEV-1\nAssisted-by: OpenCode (GPT-6.1 Sol)".into();
+        let refreshed = cache
+            .publish(vec![SourceUpdate {
+                source_id: "test-forge".into(),
+                result: Ok(SourceData {
+                    pull_requests: vec![pull.clone()],
+                    ..Default::default()
+                }),
+            }])
+            .await
+            .unwrap()
+            .board;
+        assert_eq!(refreshed.pull_requests[0].linked_issue_keys, ["LINK-7"]);
+        for i in &refreshed.issues {
+            assert_eq!(
+                i.linked_pr_ids,
+                if i.key == "LINK-7" {
+                    vec![pull.id.clone()]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn account_change_purges_derived_cross_source_links_and_prior_success_before_failure() {
     use pullboard::model::Kind;
     let mut c = config();

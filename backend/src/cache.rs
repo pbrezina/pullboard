@@ -725,8 +725,7 @@ fn reconcile_links(snapshot: &mut Snapshot) {
     // Cross-source links are derived, not durable authorizations to retain another
     // account's private issue keys or PR IDs after a principal is quarantined.
     for pr in &mut snapshot.board.pull_requests {
-        pr.linked_issue_keys =
-            crate::forge::references(&format!("{}\n{}", pr.title, pr.description));
+        pr.linked_issue_keys = crate::forge::references(&pr.description);
         for (key, url) in &snapshot.issue_weblinks {
             if url == &pr.url {
                 pr.linked_issue_keys.push(key.clone());
